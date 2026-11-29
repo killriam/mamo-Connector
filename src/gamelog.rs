@@ -256,6 +256,14 @@ pub fn scan_directory(config: &GameLogConfig) -> Result<Vec<PathBuf>> {
         let path = entry.path();
         
         if path.is_file() {
+            // A running slot simulation writes synthetic sim_ games here and deletes them after
+            // uploading them to the experiment; they must never reach the real game history.
+            // ponytail: only guarded while the run lasts (the runner deletes its files either way);
+            // upgrade = Forge writing experiment games to their own folder.
+            let is_sim = entry.file_name().to_string_lossy().starts_with("sim_");
+            if is_sim && crate::slot_experiment::RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
+                continue;
+            }
             if let Some(ext) = path.extension() {
                 let ext_str = ext.to_string_lossy().to_lowercase();
                 if config.file_extensions.iter().any(|e| e.to_lowercase() == ext_str) {
@@ -264,7 +272,7 @@ pub fn scan_directory(config: &GameLogConfig) -> Result<Vec<PathBuf>> {
             }
         }
     }
-    
+
     // Sort by modification time (newest first)
     files.sort_by(|a, b| {
         let time_a = a.metadata().ok().and_then(|m| m.modified().ok());

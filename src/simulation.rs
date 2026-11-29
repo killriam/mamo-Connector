@@ -458,6 +458,25 @@ pub struct ReplayVerificationResult {
     pub message: String,
 }
 
+/// The Forge JAR from the configured Forge path: the path itself, or the newest
+/// forge-gui-desktop JAR inside it when it is a folder.
+pub fn resolve_forge_jar_path() -> Result<PathBuf> {
+    let settings = Settings::load()?;
+    let forge_path = settings
+        .forge_path
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| anyhow!("Forge path not configured. Set it in the Setup tab."))?;
+
+    let forge_path_buf = PathBuf::from(forge_path);
+    if forge_path_buf.is_dir() {
+        crate::forge::resolve_latest_forge_jar(&forge_path_buf)
+            .ok_or_else(|| anyhow!("No forge-gui-desktop JAR found in: {}", forge_path_buf.display()))
+    } else {
+        Ok(forge_path_buf)
+    }
+}
+
 /// Run `java -jar <forge.jar> sim -d <deck1> <deck2> -n 1 -f commander -c <timeout> -r <replay_json>`
 /// and parse its "Game Result" line.
 ///
@@ -473,20 +492,7 @@ pub async fn run_replay_verification(
     timeout_secs: u32,
     log: &dyn Fn(&str),
 ) -> Result<ReplayVerificationResult> {
-    let settings = Settings::load()?;
-    let forge_path = settings
-        .forge_path
-        .as_deref()
-        .filter(|p| !p.is_empty())
-        .ok_or_else(|| anyhow!("Forge path not configured. Set it in the Setup tab."))?;
-
-    let forge_path_buf = PathBuf::from(forge_path);
-    let jar_path = if forge_path_buf.is_dir() {
-        crate::forge::resolve_latest_forge_jar(&forge_path_buf)
-            .ok_or_else(|| anyhow!("No forge-gui-desktop JAR found in: {}", forge_path_buf.display()))?
-    } else {
-        forge_path_buf
-    };
+    let jar_path = resolve_forge_jar_path()?;
 
     log(&format!(
         "Verifying replay headlessly: '{}' vs '{}' ({})",

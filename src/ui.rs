@@ -516,6 +516,23 @@ fn is_deckless_evaluation_action(action: &str, has_deck_reference: bool) -> bool
 /// as opposed to account/deck-management actions like `auth` or `import-user-decks` — used to
 /// gate the Play tab's status strip so it only ever says "Launching" for something that's
 /// actually about to launch Forge.
+/// While a slot simulation runs: its progress line and a Cancel button (stops the current game).
+fn render_slot_experiment_status(ui: &mut egui::Ui) {
+    use crate::slot_experiment::{CANCEL, PROGRESS, RUNNING};
+    if !RUNNING.load(Ordering::Relaxed) {
+        return;
+    }
+    let cancelling = CANCEL.load(Ordering::Relaxed);
+    let label = if cancelling { "Cancelling…" } else { "Cancel simulation" };
+    if ui.add_enabled(!cancelling, egui::Button::new(label).small()).clicked() {
+        CANCEL.store(true, Ordering::Relaxed);
+    }
+    let text = PROGRESS.lock().ok().and_then(|p| p.clone()).unwrap_or_else(|| "Slot simulation starting…".to_string());
+    ui.label(egui::RichText::new(text).small().strong());
+    // Keep the line fresh between games (each game takes minutes; once a second is plenty)
+    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+}
+
 fn deeplink_starts_play_session(action: &str) -> bool {
     matches!(
         action,
@@ -2862,6 +2879,7 @@ impl LauncherApp {
                         if ui.small_button("Show Activity").clicked() {
                             self.activity_panel_collapsed = false;
                         }
+                        render_slot_experiment_status(ui);
                         // Show latest entry inline
                         if let Ok(log) = self.activity_log.lock() {
                             if let Some(entry) = log.entries.first() {
@@ -2896,6 +2914,7 @@ impl LauncherApp {
                         if ui.small_button("Hide Activity").clicked() {
                             self.activity_panel_collapsed = true;
                         }
+                        render_slot_experiment_status(ui);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("Clear").clicked() {
                                 if let Ok(mut log) = self.activity_log.lock() {

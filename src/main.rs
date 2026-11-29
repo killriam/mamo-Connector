@@ -12,6 +12,7 @@ mod registration;
 mod secrets;
 mod settings;
 mod simulation;
+mod slot_experiment;
 mod ui;
 mod user_decks;
 

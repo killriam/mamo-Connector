@@ -161,6 +161,7 @@ pub async fn handle_command_with_logger(deeplink: &Deeplink, log_collector: Opti
         "launch-forge" | "launchforge" | "playtest" => handle_launch_forge_with_logger(deeplink, log_collector).await, // Launch Forge with deck
         "replay-game" | "replaygame" => handle_replay_game_with_logger(deeplink, log_collector).await, // Replay a game in Forge
         "verify-replay-game" | "verifyreplaygame" => handle_verify_replay_game_with_logger(deeplink, log_collector).await, // Headless: verify a replay reconstructs & plays without the GUI
+        "simulate-experiment" => handle_simulate_experiment(deeplink, log_collector).await, // Legacy slot simulation: mamoConnector://simulate-experiment/<experimentId>?deckId=<deckId>
         "print-proxies" | "printproxies" => handle_print_proxies(deeplink).await, // Build proxy/marker XML via backend and open the print GUI
         "import-user-decks" | "importuserdecks" => handle_import_user_decks(deeplink).await,
         "list-user-decks" | "listuserdecks" => handle_list_user_decks(deeplink).await,
@@ -1347,6 +1348,33 @@ async fn handle_list_user_decks(deeplink: &Deeplink) -> CommandResult {
 ///   2. Run Forge headless batch simulation
 ///   3. Analyse per-game stat JSONs with Python script
 ///   4. POST aggregated report to MaMo backend
+/// Handle `mamoConnector://simulate-experiment/<experimentId>?deckId=<deckId>`.
+///
+/// Plays a Legacy slot simulation's games headlessly and uploads each one (see `slot_experiment`).
+async fn handle_simulate_experiment(deeplink: &Deeplink, log_collector: Option<SharedLogCollector>) -> CommandResult {
+    let log = |msg: &str| {
+        info!("{}", msg);
+        if let Some(ref collector) = log_collector {
+            if let Ok(mut logs) = collector.lock() {
+                logs.push(msg.to_string());
+            }
+        }
+    };
+    let (Some(experiment_id), Some(deck_id)) = (deeplink.path_segment.clone(), deeplink.deck_id.clone()) else {
+        return CommandResult::MissingParameters(
+            "Use mamoConnector://simulate-experiment/<experimentId>?deckId=<deckId>".to_string(),
+        );
+    };
+    match crate::slot_experiment::run(&experiment_id, &deck_id, &log).await {
+        Ok(message) => CommandResult::SimulationCompleted(SimulationResult { success: true, message, report: None }),
+        Err(e) => CommandResult::SimulationCompleted(SimulationResult {
+            success: false,
+            message: format!("Slot simulation stopped: {}", e),
+            report: None,
+        }),
+    }
+}
+
 async fn handle_simulate(deeplink: &Deeplink, log_collector: Option<SharedLogCollector>) -> CommandResult {
     let log = |msg: &str| {
         info!("{}", msg);
