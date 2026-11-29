@@ -23,6 +23,9 @@ The Connector treats Forge as having **failed to launch** if the process exits w
 
 ## Bug found 2026-11-29: a removed card under test is still dealt
 
+> **Fixed in Forge `replay-Features` 2026-11-29 ("fix: lobby plays the deck as saved by the Deck Editor").**
+> The main cause was different from the guess below. When a deck was already selected in the lobby, the lobby kept the copy from **before** the Deck Editor save, so the next game used the old deck, Kitten included. That also explains the 99 cards. In that fix the lobby now reloads the deck after an editor save, saving drops `CardsUnderTest` names that are no longer in the deck, and the guarantee reports a listed card the library doesn't hold instead of dealing it.
+
 **Seen:** the player took Displacer Kitten out of `killriam - Federation Fleet (2026-11-29)` in Forge's **Deck Editor**, saved, and started a new game. Displacer Kitten was the first card of the opening hand.
 
 **Deck file after the save** (Forge's own serializer, `|SET|[n]` lines):
