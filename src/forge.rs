@@ -1037,6 +1037,19 @@ pub fn launch_forge_replay(replay_path: &str) -> Result<ForgeLaunchResult> {
     )
 }
 
+/// Resolves a deck reference as passed to the launch functions — a direct file path, or a name
+/// inside Forge's commander deck directory matching `<stem>` or `<stem>.dck` — to the `.dck` file.
+pub(crate) fn resolve_deck_file(path_str: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(path_str);
+    if path.is_file() {
+        return Some(path);
+    }
+    let dir = get_forge_deck_directory()?;
+    [dir.join(path_str), dir.join(format!("{}.dck", path_str))]
+        .into_iter()
+        .find(|p| p.is_file())
+}
+
 /// Helper to read a .dck file and extract the internal deck Name from its metadata header.
 /// This is crucial because Windows filenames are sanitized (e.g., replacing colons with underscores),
 /// but Forge matches the CLI --deck parameter against the internal "Name=" metadata.
@@ -1044,26 +1057,7 @@ pub fn launch_forge_replay(replay_path: &str) -> Result<ForgeLaunchResult> {
 /// Resolves `path_str` as a direct file path, or looks inside Forge's commander deck directory
 /// matching `<stem>` or `<stem>.dck`.
 fn extract_deck_name_from_file(path_str: &str) -> Option<String> {
-    let path = PathBuf::from(path_str);
-    let resolved = if path.is_file() {
-        Some(path)
-    } else if let Some(dir) = get_forge_deck_directory() {
-        let direct = dir.join(path_str);
-        if direct.is_file() {
-            Some(direct)
-        } else {
-            let with_ext = dir.join(format!("{}.dck", path_str));
-            if with_ext.is_file() {
-                Some(with_ext)
-            } else {
-                None
-            }
-        }
-    } else {
-        None
-    };
-
-    if let Some(p) = resolved {
+    if let Some(p) = resolve_deck_file(path_str) {
         if let Ok(content) = std::fs::read_to_string(&p) {
             for line in content.lines() {
                 if line.starts_with("Name=") {
@@ -1187,6 +1181,18 @@ pub fn launch_forge_from_settings_with_named_seats(
         }
         if result.success && !notes.is_empty() {
             result.message = format!("{} {}", result.message, notes.join(" "));
+        }
+        // Remember what was launched for "Rematch with a change" — the original request, not
+        // the trimmed fallback, so a rematch after a Forge update gets the whole table again.
+        if result.success {
+            if let Some(deck) = deck_path {
+                crate::rematch::record_launch(crate::rematch::LastLaunch {
+                    deck_path: deck.to_string(),
+                    opponent_paths: opponent_paths.iter().map(|p| p.to_string()).collect(),
+                    seat_names: seat_names.iter().map(|n| n.map(str::to_string)).collect(),
+                    guarantee_cards_under_test,
+                });
+            }
         }
         return Ok(result);
     }

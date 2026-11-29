@@ -1994,7 +1994,7 @@ pub(crate) fn sanitize_filename(name: &str) -> String {
 
 /// For double-faced cards like "Brightclimb Pathway // Grimclimb Pathway",
 /// Forge only recognizes the front face name. This returns just the front face.
-fn front_face_name(full_name: &str) -> &str {
+pub(crate) fn front_face_name(full_name: &str) -> &str {
     full_name.split(" // ").next().unwrap_or(full_name)
 }
 

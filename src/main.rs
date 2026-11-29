@@ -8,6 +8,7 @@ mod gamelog;
 mod install;
 mod proxy_print;
 mod proxy_setup;
+mod rematch;
 mod registration;
 mod secrets;
 mod settings;

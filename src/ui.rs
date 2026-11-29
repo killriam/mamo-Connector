@@ -11,7 +11,7 @@ use crate::deck::{create_deck_from_moxfield, DeckStatus, create_deck_from_archid
 use crate::user_decks::{DeckOrigin, RemoteDeck, UserDeckSource};
 use rfd::FileDialog;
 use crate::deeplink::Deeplink;
-use crate::forge::{get_default_forge_path, resolve_latest_forge_jar, validate_forge_path, launch_forge_from_settings, list_forge_decks, ForgeLaunchResult};
+use crate::forge::{get_default_forge_path, resolve_latest_forge_jar, validate_forge_path, launch_forge_from_settings, launch_forge_from_settings_with_named_seats, list_forge_decks, ForgeLaunchResult};
 use crate::gamelog::{GameLogConfig, GameLogProcessResult, GameLogStats, ScanSummary, get_default_forge_log_directory, validate_directory, scan_directory, load_processed_files, save_processed_files, DeckMappings, fetch_my_decks, suggest_deck_matches, load_cached_decks, save_cached_decks, process_new_logs_with_filter, GameLogFilterOptions, FilePreviewInfo};
 use crate::registration::{RegistrationOutcome, RegistrationStatus};
 use crate::settings::{Settings, SavedLink, SavedLinkType};
@@ -172,6 +172,22 @@ struct ForgeUpdateCheckState {
     /// the same update (e.g. the periodic tick and the pre-launch dialog both wanting to
     /// install the same staged download).
     finalizing: bool,
+}
+
+/// The Play tab's "Rematch with a change" form: which card of the last launched deck to take
+/// out and which to put in (see `crate::rematch`).
+#[derive(Default)]
+struct RematchForm {
+    /// Deck reference the card list below was read from — reloaded when the last launch changes.
+    loaded_for: Option<String>,
+    /// The resolved `.dck` of `loaded_for`, if it still exists.
+    deck_file: Option<std::path::PathBuf>,
+    /// Main deck card names of `deck_file`, for the "take out" picker.
+    cards: Vec<String>,
+    remove: Option<String>,
+    add: String,
+    /// Last error from building the rematch deck (unknown card, unreadable file, …).
+    error: Option<String>,
 }
 
 /// Destructive actions that require a confirmation dialog
@@ -1517,6 +1533,8 @@ struct LauncherApp {
     forge_local_decks_refresh_requested: Arc<AtomicBool>,
     /// True while an account deck selected in the Home tab picker is being downloaded and launched
     is_launching_selected_deck: Arc<Mutex<bool>>,
+    /// Play tab "Rematch with a change" form — see `RematchForm`
+    rematch: RematchForm,
     /// Which destructive action is pending confirmation (None = no dialog showing)
     confirm_action: Option<ConfirmAction>,
     /// Current phase of the play session — see `PlaySession` doc comment
@@ -1813,6 +1831,7 @@ impl LauncherApp {
             decks_fetch_requested,
             forge_local_decks_refresh_requested,
             is_launching_selected_deck: Arc::new(Mutex::new(false)),
+            rematch: RematchForm::default(),
             confirm_action: None,
             play_session: Arc::new(Mutex::new(PlaySession::default())),
             scan_slot: ScanSlot::default(),
@@ -5012,6 +5031,176 @@ impl LauncherApp {
         });
     }
 
+    /// "Rematch with a change": swap one main deck card of the last launched deck and start Forge
+    /// again with the same opponents and seats (see `crate::rematch`). Hidden until the Connector
+    /// has launched a deck in this run.
+    fn render_rematch_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(last) = crate::rematch::last_launch() else { return; };
+
+        // (Re)load the card list when a different deck was launched last.
+        if self.rematch.loaded_for.as_deref() != Some(last.deck_path.as_str()) {
+            let deck_file = crate::forge::resolve_deck_file(&last.deck_path);
+            let cards = deck_file
+                .as_ref()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .map(|c| crate::rematch::main_deck_card_names(&c))
+                .unwrap_or_default();
+            self.rematch = RematchForm {
+                loaded_for: Some(last.deck_path.clone()),
+                deck_file,
+                cards,
+                ..RematchForm::default()
+            };
+        }
+
+        let session = self.play_session.lock().unwrap().clone();
+        let forge_busy = matches!(session, PlaySession::Launching | PlaySession::Playing);
+        let is_launching = *self.is_launching_selected_deck.lock().unwrap();
+
+        ui.group(|ui| {
+            ui.label(egui::RichText::new("Rematch with a change").strong());
+            let deck_label = self
+                .rematch
+                .deck_file
+                .as_ref()
+                .and_then(|p| p.file_stem())
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| last.deck_path.clone());
+            let opponents = last.opponent_paths.len();
+            ui.label(
+                egui::RichText::new(format!(
+                    "Play {deck_label} again against the same {} with one card swapped. The swap is a local copy only — your MaMo deck stays as it is.",
+                    if opponents == 1 { "opponent".to_string() } else { format!("{opponents} opponents") }
+                ))
+                .small()
+                .color(egui::Color32::GRAY),
+            );
+            ui.add_space(spacing::SPACE_5);
+
+            if self.rematch.cards.is_empty() {
+                ui.label(
+                    egui::RichText::new("The deck file of the last game can't be read any more, so no card can be swapped.")
+                        .small()
+                        .color(colors::WARNING),
+                );
+                return;
+            }
+
+            ui.horizontal(|ui| {
+                let take_out = ui.label("Take out:");
+                let selected = self.rematch.remove.clone().unwrap_or_else(|| "— pick a card —".to_string());
+                egui::ComboBox::from_id_source("rematch_take_out")
+                    .width(220.0)
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        for card in &self.rematch.cards {
+                            ui.selectable_value(&mut self.rematch.remove, Some(card.clone()), card);
+                        }
+                    })
+                    .response
+                    .labelled_by(take_out.id);
+            });
+            ui.horizontal(|ui| {
+                let put_in = ui.label("Put in:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.rematch.add)
+                        .hint_text("exact English card name")
+                        .desired_width(220.0),
+                )
+                .labelled_by(put_in.id);
+            });
+
+            let ready = self.rematch.remove.is_some() && !self.rematch.add.trim().is_empty();
+            ui.horizontal(|ui| {
+                let label = if is_launching { "Launching…" } else { "Start rematch" };
+                let button = ui.add_enabled(ready && !forge_busy && !is_launching, egui::Button::new(label));
+                if button.clicked() {
+                    self.start_rematch(last.clone(), ctx);
+                }
+                if forge_busy {
+                    ui.label(
+                        egui::RichText::new("Close Forge first — a running Forge doesn't pick up the changed deck.")
+                            .small()
+                            .color(colors::WARNING),
+                    );
+                }
+            });
+            if let Some(err) = &self.rematch.error {
+                ui.label(egui::RichText::new(err).small().color(colors::ERROR));
+            }
+        });
+        ui.add_space(spacing::SPACE_10);
+    }
+
+    /// Writes the rematch copy of the last deck and launches Forge with it and the last launch's
+    /// opponents and seats. Skips the pre-launch "decks changed on MaMo" refresh on purpose: a
+    /// refresh of this deck would delete the rematch copy it is about to play.
+    fn start_rematch(&mut self, last: crate::rematch::LastLaunch, ctx: &egui::Context) {
+        let (Some(deck_file), Some(remove)) = (self.rematch.deck_file.clone(), self.rematch.remove.clone()) else {
+            return;
+        };
+        let rematch_path = match crate::rematch::write_rematch_deck(&deck_file, &remove, &self.rematch.add) {
+            Ok(path) => path,
+            Err(e) => {
+                self.rematch.error = Some(format!("{e:#}"));
+                return;
+            }
+        };
+        self.rematch.error = None;
+        if let Ok(mut log) = self.activity_log.lock() {
+            log.log_info(format!("Rematch: {} out, {} in", remove, self.rematch.add.trim()));
+        }
+
+        *self.is_launching_selected_deck.lock().unwrap() = true;
+        *self.play_session.lock().unwrap() = PlaySession::Launching;
+
+        let activity_log = self.activity_log.clone();
+        let forge_pid = self.forge_pid.clone();
+        let forge_monitoring_since = self.forge_monitoring_since.clone();
+        let is_launching = self.is_launching_selected_deck.clone();
+        let refresh_requested = self.forge_local_decks_refresh_requested.clone();
+        let play_session = Arc::clone(&self.play_session);
+        let ctx_clone = ctx.clone();
+
+        // spawn_blocking: the launch waits out Forge's start-up grace period (see spawn_and_verify).
+        self.runtime_handle.spawn_blocking(move || {
+            let deck = rematch_path.to_string_lossy().to_string();
+            let opponents: Vec<&str> = last.opponent_paths.iter().map(String::as_str).collect();
+            let seats: Vec<Option<&str>> = last.seat_names.iter().map(Option::as_deref).collect();
+            let result = launch_forge_from_settings_with_named_seats(
+                Some(&deck),
+                &opponents,
+                &seats,
+                last.guarantee_cards_under_test,
+            );
+            match result {
+                Ok(result) => {
+                    if let Ok(mut log) = activity_log.lock() {
+                        if result.success {
+                            log.log_success(&result.message);
+                        } else {
+                            log.log_error(&result.message);
+                        }
+                    }
+                    if let Some(pid) = result.pid {
+                        *forge_pid.lock().unwrap() = Some(pid);
+                        *forge_monitoring_since.lock().unwrap() = Some(Instant::now());
+                    }
+                    *play_session.lock().unwrap() = if result.success { PlaySession::Playing } else { PlaySession::Watching };
+                }
+                Err(e) => {
+                    if let Ok(mut log) = activity_log.lock() {
+                        log.log_error(format!("Failed to launch Forge: {e}"));
+                    }
+                    *play_session.lock().unwrap() = PlaySession::Watching;
+                }
+            }
+            refresh_requested.store(true, Ordering::Relaxed);
+            *is_launching.lock().unwrap() = false;
+            ctx_clone.request_repaint();
+        });
+    }
+
     fn render_play_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             // Compact connection status — full account/Forge management lives in Setup now;
@@ -5200,6 +5389,8 @@ impl LauncherApp {
             });
 
             ui.add_space(spacing::SPACE_10);
+
+            self.render_rematch_card(ui, ctx);
 
             let directory_valid = self.gamelog_state.lock().unwrap().directory_valid;
             if !directory_valid {
