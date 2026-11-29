@@ -1568,7 +1568,11 @@ impl LauncherApp {
         
         // Store deeplink for deferred processing with progress logging
         let started_with_deeplink = state.deeplink.is_some();
-        let initial_flash = state.command_result.as_ref().map(|result| result.is_success());
+        let initial_flash = state
+            .command_result
+            .as_ref()
+            .filter(|result| !result.opened_forge())
+            .map(|result| result.is_success());
         let pending_initial_deeplink = state.deeplink.clone();
         
         // Log the command result if already present (pre-processed, e.g. auth)
@@ -2748,7 +2752,11 @@ impl LauncherApp {
                 }
             }
 
-            flash_taskbar(&ctx_clone, result.is_success());
+            // A successful Forge launch is its own feedback, and Forge keeps the focus, so a flash
+            // here would blink for the whole game.
+            if !result.opened_forge() {
+                flash_taskbar(&ctx_clone, result.is_success());
+            }
             ctx_clone.request_repaint();
         });
     }

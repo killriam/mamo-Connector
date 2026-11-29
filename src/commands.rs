@@ -67,6 +67,17 @@ impl CommandResult {
         }
     }
 
+    /// True when this result put a Forge window in front of the user. Forge then holds the
+    /// focus, so a taskbar flash on the Connector would keep blinking until it is clicked.
+    pub fn opened_forge(&self) -> bool {
+        match self {
+            CommandResult::DeckCreatedAndLaunched(_, forge_result)
+            | CommandResult::ForgeLaunched(forge_result)
+            | CommandResult::ReplayGameLaunched(forge_result) => forge_result.success,
+            _ => false,
+        }
+    }
+
     pub fn is_success(&self) -> bool {
         match self {
             CommandResult::DeckCreated(result) => result.success,
@@ -1785,6 +1796,16 @@ fn parse_mana_cost(cost: &str) -> (u8, u8, u8, u8, u8, u8) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_a_successful_forge_launch_counts_as_opening_forge() {
+        use crate::forge::ForgeLaunchResult;
+        let ok = || ForgeLaunchResult::success("ok", None, None, Some(1));
+        assert!(CommandResult::ForgeLaunched(ok()).opened_forge());
+        assert!(CommandResult::ReplayGameLaunched(ok()).opened_forge());
+        assert!(!CommandResult::ForgeLaunched(ForgeLaunchResult::failure("no")).opened_forge());
+        assert!(!CommandResult::AuthTokenSaved("t".into()).opened_forge());
+    }
 
     #[test]
     fn seat_names_only_at_a_named_table() {
