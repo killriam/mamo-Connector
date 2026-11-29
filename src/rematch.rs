@@ -125,7 +125,45 @@ pub fn swap_card(content: &str, remove: &str, add: &str) -> Result<String> {
     if !renamed {
         return Err(anyhow!("The deck file has no Name= in [metadata]."));
     }
-    Ok(out.join("\n") + "\n")
+    let swapped = out.join("\n") + "\n";
+    // A card taken out of the deck must also leave `CardsUnderTest=`: Forge's opening-hand
+    // guarantee deals the cards listed there even when they are no longer in [Main].
+    let still_in_deck = main_deck_card_names(&swapped)
+        .iter()
+        .any(|n| n.eq_ignore_ascii_case(remove.trim()));
+    if still_in_deck {
+        return Ok(swapped);
+    }
+    Ok(drop_from_cards_under_test(&swapped, remove.trim()))
+}
+
+/// Removes `card` from the `[metadata]` `CardsUnderTest=` list (`; `-separated, as the backend's
+/// Forge export writes it), and drops the line when nothing is left.
+fn drop_from_cards_under_test(content: &str, card: &str) -> String {
+    let mut section = String::new();
+    let mut out: Vec<String> = Vec::new();
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_lowercase();
+        } else if section == "metadata" {
+            if let Some((key, value)) = line.split_once('=') {
+                if key.trim().eq_ignore_ascii_case("CardsUnderTest") {
+                    let kept: Vec<&str> = value
+                        .split(';')
+                        .map(str::trim)
+                        .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(card))
+                        .collect();
+                    if !kept.is_empty() {
+                        out.push(format!("{}={}", key.trim(), kept.join("; ")));
+                    }
+                    continue;
+                }
+            }
+        }
+        out.push(raw.to_string());
+    }
+    out.join("\n") + "\n"
 }
 
 /// `killriam - Deck (2026-02-15)` -> `killriam - Deck Rematch (2026-02-15)`. The date stays last
@@ -206,6 +244,22 @@ mod tests {
         assert!(out.contains("1 Sol Ring|C21|12\n"));
         assert!(out.contains("NewCardsSinceLastRevision=Sol Ring\n"));
         assert!(out.contains("1 Lathril, Blade of the Elves|KHC|1\n"));
+    }
+
+    #[test]
+    fn swap_drops_removed_card_from_cards_under_test() {
+        let deck = "[metadata]\nName=k - Fleet (2026-11-29)\nCardsUnderTest=Displacer Kitten; Sol Ring\n[Main]\n1 Displacer Kitten\n1 Sol Ring\n";
+        let out = swap_card(deck, "Displacer Kitten", "Arcane Signet").expect("swap");
+        assert!(out.contains("CardsUnderTest=Sol Ring\n"));
+        let out = swap_card(&out, "Sol Ring", "Mind Stone").expect("swap");
+        assert!(!out.contains("CardsUnderTest"));
+    }
+
+    #[test]
+    fn swap_keeps_cards_under_test_while_a_copy_remains() {
+        let deck = "[metadata]\nName=k - Fleet\nCardsUnderTest=Forest\n[Main]\n2 Forest\n";
+        let out = swap_card(deck, "Forest", "Island").expect("swap");
+        assert!(out.contains("CardsUnderTest=Forest\n"));
     }
 
     #[test]

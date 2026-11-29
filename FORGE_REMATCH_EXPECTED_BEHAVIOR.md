@@ -2,7 +2,7 @@
 
 **For:** the Forge (killriam/forge) maintainers
 **From:** mamo-Connector, 2026-11-29
-**Status:** Connector side built (not released). Items 1–2 are needed for it to work well; item 3 is a follow-up request.
+**Status:** Connector side built (not released). The cards-under-test bug below is the most urgent. Items 1–2 are needed for the rematch to work well; item 3 is a follow-up request.
 
 ## What the Connector now does
 
@@ -11,7 +11,7 @@ Players often want to play the same game again with one card changed. The Connec
 1. The player picks one `[Main]` card to take out and types the name of a card to put in.
 2. The Connector writes a **new** `.dck` next to the original in Forge's commander deck folder:
    - File and `Name=`: `<original name> Rematch (<date>)`, e.g. `killriam - Elves Rematch (2026-02-15)`.
-   - All other lines are copied unchanged. The removed line loses one copy (or is dropped). The new card is added as a bare `1 <Card Name>` line, with no set code or collector number, at the end of `[Main]`.
+   - All other lines are copied unchanged, except that a card taken out completely is also removed from `CardsUnderTest=`. The removed line loses one copy (or is dropped). The new card is added as a bare `1 <Card Name>` line, with no set code or collector number, at the end of `[Main]`.
 3. The player must close Forge first. The Connector then starts a **new** Forge process with the same arguments as the last launch, except `--deck`:
 
    ```
@@ -20,6 +20,34 @@ Players often want to play the same game again with one card changed. The Connec
    ```
 
 The Connector treats Forge as having **failed to launch** if the process exits within 400 ms, and shows Forge's stderr to the player.
+
+## Bug found 2026-11-29: a removed card under test is still dealt
+
+**Seen:** the player took Displacer Kitten out of `killriam - Federation Fleet (2026-11-29)` in Forge's **Deck Editor**, saved, and started a new game. Displacer Kitten was the first card of the opening hand.
+
+**Deck file after the save** (Forge's own serializer, `|SET|[n]` lines):
+
+```
+[metadata]
+Name=killriam - Federation Fleet (2026-11-29)
+Deck Type=Constructed
+CardsUnderTest=Displacer Kitten
+NewCardsSinceLastRevision=Captain Jean-Luc Picard; Displacer Kitten; Raff Capashen, Ship's Mage
+[Main]
+...99 cards, no Displacer Kitten...
+[Commander]
+1 Jean-Luc Picard, Luminary|TRC|[3]
+```
+
+**Cause:** the Deck Editor keeps `CardsUnderTest=` after the card is removed. The opening-hand guarantee then deals every name listed there, whether or not that card is in `[Main]`. The screenshot also shows 7 cards in hand and 92 in library, so 99 cards. That means the Kitten seems to have taken the place of a real deck card rather than been added as a 100th card. Please check that.
+
+**Expected:**
+- The guarantee **only moves cards that are in the library into the hand**. It never creates a card. A listed name that isn't in `[Main]` is skipped, with a log line.
+- When the Deck Editor removes the last copy of a card, it also removes that card from `CardsUnderTest=`, and drops the line when the list is empty. `NewCardsSinceLastRevision=` is only a marker and can stay as it is.
+
+**Connector side, done:** "Rematch with a change" now removes the card it takes out from `CardsUnderTest=` (list separator `; `, as MaMo's export writes it). Decks edited in Forge's Deck Editor still need the fix above.
+
+**Please also confirm:** does a "new game" started from inside Forge reuse `--guarantee-cards-under-test` from the original launch? The player started this game from Forge, not from the Connector.
 
 ## Expected behavior
 
@@ -55,6 +83,7 @@ Until this exists, the Connector keeps the "close Forge first" rule. Nothing on 
 - Uploaded game logs for a rematch carry the rematch deck name. That name has no MaMo deck mapping yet, so the game isn't attributed to the MaMo deck. This is intended for now, since the deck differs by one card.
 
 ## Acceptance checks (Forge side)
+0. A deck with `CardsUnderTest=Displacer Kitten` and no Displacer Kitten in `[Main]`, launched with `--guarantee-cards-under-test`, never deals the Kitten and keeps 99 main-deck cards. After removing a card under test in the Deck Editor and saving, the card is gone from `CardsUnderTest=`.
 1. With a deck file written to the folder one second before launch, `--deck "<its Name=>"` seats it as player 1.
 2. A deck containing `1 Notacard Xyz` makes Forge exit non-zero with the card name in stderr.
 3. (Item 3) With Forge open on the main screen, a second `gui --deck ...` launch starts a match in the existing window and the second process exits 0.
