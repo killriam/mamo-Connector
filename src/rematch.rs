@@ -68,6 +68,16 @@ pub fn swap_card(content: &str, remove: &str, add: &str) -> Result<String> {
     if add.contains('|') || add.contains('[') || add.contains('\n') {
         return Err(anyhow!("A card name cannot contain '|', '[' or line breaks."));
     }
+    // Commander decks are singleton: a second copy would make Forge's lobby reject the deck.
+    // ponytail: only basic lands are exempt — cards like Relentless Rats that allow any number
+    // are refused too. Upgrade path: ask MaMo's card data for "any number" cards.
+    let already_in_deck = main_deck_card_names(content)
+        .into_iter()
+        .chain(section_lines(content, "commander").filter_map(|l| parse_card_line(l).map(|(_, n)| n)))
+        .any(|n| n.eq_ignore_ascii_case(add));
+    if already_in_deck && !is_basic_land(add) && !add.eq_ignore_ascii_case(remove.trim()) {
+        return Err(anyhow!("'{add}' is already in the deck — a Commander deck holds one copy of each card."));
+    }
 
     let mut out: Vec<String> = Vec::new();
     let mut section = String::new();
@@ -200,6 +210,14 @@ pub fn write_rematch_deck(deck_file: &Path, remove: &str, add: &str) -> Result<P
     Ok(path)
 }
 
+fn is_basic_land(name: &str) -> bool {
+    let name = name.trim();
+    let name = name.strip_prefix("Snow-Covered ").unwrap_or(name);
+    ["Plains", "Island", "Swamp", "Mountain", "Forest", "Wastes"]
+        .iter()
+        .any(|b| b.eq_ignore_ascii_case(name))
+}
+
 fn is_date_suffix(s: &str) -> bool {
     // " (YYYY-MM-DD)"
     let Some(inner) = s.strip_prefix(" (").and_then(|r| r.strip_suffix(')')) else {
@@ -263,6 +281,16 @@ mod tests {
     }
 
     #[test]
+    fn swap_refuses_a_second_copy_except_basic_lands() {
+        let err = swap_card(DECK, "Llanowar Elves", "sol ring").unwrap_err();
+        assert!(err.to_string().contains("already in the deck"));
+        let err = swap_card(DECK, "Sol Ring", "Lathril, Blade of the Elves").unwrap_err();
+        assert!(err.to_string().contains("already in the deck"));
+        assert!(swap_card(DECK, "Sol Ring", "Forest").is_ok());
+        assert!(swap_card(DECK, "Sol Ring", "Snow-Covered Forest").is_ok());
+    }
+
+    #[test]
     fn swap_decrements_multiple_copies() {
         let out = swap_card(DECK, "Forest", "Island").expect("swap");
         assert!(out.contains("1 Forest|ZNR|1\n"));
@@ -317,3 +345,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+

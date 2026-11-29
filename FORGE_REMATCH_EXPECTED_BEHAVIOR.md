@@ -81,6 +81,18 @@ Today the button stays disabled while Forge is running, because a running Forge 
 
 Until this exists, the Connector keeps the "close Forge first" rule. Nothing on our side depends on item 3.
 
+## Test results 2026-11-29 (Forge 2.0.16-SNAPSHOT-11.29-0635, Connector v0.3.44)
+
+| Check | Result |
+|---|---|
+| Item 1: a rematch deck written just before launch is found by `Name=` (sim `-d` and GUI `--deck`) | ✅ Pass. The GUI lobby shows the rematch deck in seat 1 with `--name1` applied, opponent in seat 2 |
+| Item 1: a bare `1 Fellwar Stone` line (no set code) resolves | ✅ Pass. It's dealt in the opening hand with `-g 1` |
+| Stale `CardsUnderTest=… Displacer Kitten` with no Kitten in the deck | ✅ Pass. `'Displacer Kitten' is listed under test but is not in the deck's library - skipped`, and the Kitten never enters the game |
+| Item 2: unknown card `1 Notacard Xyz` | ❌ **Still open.** Forge prints `An unsupported card was requested: "Notacard Xyz" from "null"`, then plays the game without the card (exit 0) |
+| Lobby replays the deck as saved after a Deck Editor save | Not tested here: it needs clicks in the GUI |
+
+Connector side, found while testing: putting in a card the deck already has (e.g. a second Arcane Signet) was accepted. The rematch now refuses it, except for basic lands.
+
 ## Out of scope
 - The rematch deck is a local test copy only. It's never uploaded as a deck revision. The next MaMo download of the original deck deletes it, because it shares the original's base name.
 - Uploaded game logs for a rematch carry the rematch deck name. That name has no MaMo deck mapping yet, so the game isn't attributed to the MaMo deck. This is intended for now, since the deck differs by one card.
