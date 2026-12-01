@@ -33,8 +33,31 @@ use crate::settings::Settings;
 pub static RUNNING: AtomicBool = AtomicBool::new(false);
 /// Set by the Cancel button; the runner stops the current game and ends.
 pub static CANCEL: AtomicBool = AtomicBool::new(false);
-/// The current progress line, e.g. "Card 2 of 5 (Sol Ring) · game 37 of 100 · about 1 h 20 min left".
-pub static PROGRESS: Mutex<Option<String>> = Mutex::new(None);
+/// The running simulation's progress, shown in the Connector's simulation card on every tab.
+pub static PROGRESS: Mutex<Option<Progress>> = Mutex::new(None);
+
+/// What the simulation card shows.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Progress {
+    /// Games with a result in MaMo, earlier runs of the same simulation included
+    pub games_done: u32,
+    pub games_total: u32,
+    /// " · about 1 h 20 min left", empty until the first game of this run is in
+    pub eta: String,
+    /// One line per game being played right now, by candidate index, e.g. "Sol Ring · game 4 of 20"
+    pub playing: std::collections::BTreeMap<usize, String>,
+}
+
+impl Progress {
+    /// "53 of 100 games · about 1 h 20 min left"
+    pub fn summary(&self) -> String {
+        format!("{} of {} games{}", self.games_done, self.games_total, self.eta)
+    }
+
+    pub fn fraction(&self) -> f32 {
+        if self.games_total == 0 { 0.0 } else { self.games_done as f32 / self.games_total as f32 }
+    }
+}
 
 /// What `sim -capabilities` must print; an older Forge would silently ignore -g/-fp/-ss.
 pub const REQUIRED_CAPABILITIES: [&str; 3] = ["cards-under-test-window", "first-player", "per-game-seed"];
@@ -211,9 +234,9 @@ impl Drop for RunGuard {
     }
 }
 
-fn set_progress(text: &str) {
+fn update_progress(change: impl FnOnce(&mut Progress)) {
     if let Ok(mut p) = PROGRESS.lock() {
-        *p = Some(text.to_string());
+        change(p.get_or_insert_with(Progress::default));
     }
 }
 
@@ -325,6 +348,11 @@ pub async fn run(experiment_id: &str, deck_id: &str, log: &dyn Fn(&str)) -> Resu
         games_left,
         workers
     ));
+    let games_all = total * cards as u32;
+    update_progress(|p| {
+        p.games_total = games_all;
+        p.games_done = games_all - games_left;
+    });
 
     let run = Run {
         manifest: &manifest,
@@ -435,8 +463,22 @@ impl Run<'_> {
         }
     }
 
-    /// Plays game `game` of candidate `ci` with seed `seedBase + game` and uploads it.
+    /// Plays game `game` of candidate `ci` and keeps it listed in the simulation card meanwhile.
     async fn play(&self, ci: usize, game: u32) -> Result<GameEnd> {
+        let variant = &self.manifest.variants[ci];
+        update_progress(|p| {
+            p.playing
+                .insert(ci, format!("{} · game {} of {}", variant.candidate_name, game + 1, self.manifest.games_per_candidate));
+        });
+        let end = self.play_game(ci, game).await;
+        update_progress(|p| {
+            p.playing.remove(&ci);
+        });
+        end
+    }
+
+    /// Plays game `game` of candidate `ci` with seed `seedBase + game` and uploads it.
+    async fn play_game(&self, ci: usize, game: u32) -> Result<GameEnd> {
         let variant = &self.manifest.variants[ci];
         let played = self.played.load(Ordering::Relaxed);
         let line = format!(
@@ -448,7 +490,6 @@ impl Run<'_> {
             self.manifest.games_per_candidate,
             eta_text(self.started.elapsed(), played, self.games_left.load(Ordering::Relaxed))
         );
-        set_progress(&line);
         (self.log)(&line);
 
         let seed = self.manifest.seed_base + i64::from(game);
@@ -529,8 +570,17 @@ impl Run<'_> {
         if !response.status().is_success() {
             return Err(backend_error(response).await);
         }
-        self.played.fetch_add(1, Ordering::Relaxed);
-        let _ = self.games_left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(1)));
+        let played = self.played.fetch_add(1, Ordering::Relaxed) + 1;
+        let left = self
+            .games_left
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(1)))
+            .unwrap_or(0)
+            .saturating_sub(1);
+        let eta = eta_text(self.started.elapsed(), played, left);
+        update_progress(|p| {
+            p.games_done = (p.games_done + 1).min(p.games_total);
+            p.eta = eta;
+        });
         info!("[slot-experiment] {} game {} uploaded", variant.candidate_name, game + 1);
         Ok(GameEnd::Uploaded)
     }
@@ -580,6 +630,14 @@ mod tests {
         assert_eq!(worker_count(1, 5), 1);
         assert_eq!(worker_count(16, 2), 2);
         assert_eq!(worker_count(8, 0), 1);
+    }
+
+    #[test]
+    fn progress_summary_and_fraction() {
+        let p = Progress { games_done: 53, games_total: 100, eta: " · about 1 h 20 min left".to_string(), ..Default::default() };
+        assert_eq!(p.summary(), "53 of 100 games · about 1 h 20 min left");
+        assert!((p.fraction() - 0.53).abs() < 1e-6);
+        assert_eq!(Progress::default().fraction(), 0.0);
     }
 
     #[test]
