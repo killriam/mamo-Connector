@@ -8,6 +8,12 @@
 //! maps each replay file to its game, and lets Cancel stop a single game. Each replay is uploaded
 //! without `views_l2` (full replays are 6–12 MB, over the backend's body limit) and then deleted.
 //! The run resumes where the server says it stopped (`gamesDone` per candidate).
+//!
+//! Up to [`MAX_WORKERS`] games run at the same time, each worker on its **own candidate**: a candidate's
+//! games stay in order (the server takes game i only after i-1), and every replay can be checked
+//! against its candidate's deck name. Forge names replays by the second only, so two games ending in
+//! the same second can overwrite each other's file; a replay that isn't the worker's own, or is gone,
+//! is played again with the same seed.
 
 use anyhow::{Context, Result, anyhow};
 use log::{info, warn};
@@ -16,7 +22,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command as TokioCommand;
@@ -32,8 +38,36 @@ pub static PROGRESS: Mutex<Option<String>> = Mutex::new(None);
 
 /// What `sim -capabilities` must print; an older Forge would silently ignore -g/-fp/-ss.
 pub const REQUIRED_CAPABILITIES: [&str; 3] = ["cards-under-test-window", "first-player", "per-game-seed"];
-/// Forge `sim -c`: a game still running after this many seconds ends as a draw.
-const GAME_TIMEOUT_SECS: u32 = 600;
+/// Forge `sim -c`: a game still running after this many seconds ends as a draw. Most 4–5 player AI
+/// games end within 3 minutes; a timed-out game has no places, so a longer limit only costs time.
+const GAME_TIMEOUT_SECS: u32 = 300;
+/// Games played at the same time, at most.
+const MAX_WORKERS: usize = 3;
+/// A game whose replay was lost or mixed up is played again this many times before the run stops.
+const ATTEMPTS_PER_GAME: u32 = 3;
+
+/// How many games to run at once: about one per two logical CPUs, 1 to [`MAX_WORKERS`], never more
+/// than the candidates that still have games.
+// ponytail: no free-memory check; each game may take up to 4 GB (-Xmx4096m), so 3 workers can reach
+// 12 GB. Read the free RAM (e.g. sysinfo) if low-memory PCs start swapping.
+pub fn worker_count(logical_cpus: usize, candidates_with_games: usize) -> usize {
+    (logical_cpus / 2).clamp(1, MAX_WORKERS).min(candidates_with_games.max(1))
+}
+
+/// Whether a replay is this candidate's game: one player's deck is the variant file
+/// (`exp_<tag>_c<n> …`), the same rule the server uses to find the deck under test.
+pub fn replay_is_variant(replay: &serde_json::Value, variant_prefix: &str) -> bool {
+    replay
+        .pointer("/meta/players")
+        .and_then(|p| p.as_object())
+        .is_some_and(|players| {
+            players.values().any(|p| {
+                p.get("deck_name")
+                    .and_then(|d| d.as_str())
+                    .is_some_and(|d| d.starts_with(variant_prefix))
+            })
+        })
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -272,107 +306,234 @@ pub async fn run(experiment_id: &str, deck_id: &str, log: &dyn Fn(&str)) -> Resu
 
     let cards = manifest.variants.len();
     let total = manifest.games_per_candidate;
-    let mut games_left: u32 = manifest.variants.iter().map(|v| total.saturating_sub(v.games_done)).sum();
-    let started = Instant::now();
-    let mut played: u32 = 0;
+    let games_left: u32 = manifest.variants.iter().map(|v| total.saturating_sub(v.games_done)).sum();
+    // The variant decks are written up front: workers only read the folder from here on
+    let decks: Vec<String> = manifest
+        .variants
+        .iter()
+        .map(|v| write(&v.file_name, &v.content))
+        .collect::<Result<_>>()?;
+    let pending: Vec<usize> = (0..cards).filter(|&i| manifest.variants[i].games_done < total).collect();
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let workers = worker_count(cpus, pending.len());
     let seats: Vec<String> = manifest.opponents.iter().map(|o| format!("seat {}", o.seat)).collect();
     log(&format!(
-        "Slot simulation: {} cards × {} games against the decks of {} ({} games to play).",
+        "Slot simulation: {} cards × {} games against the decks of {} ({} games to play, {} at a time).",
         cards,
         total,
         seats.join(", "),
-        games_left
+        games_left,
+        workers
     ));
 
-    for (ci, variant) in manifest.variants.iter().enumerate() {
-        let deck = write(&variant.file_name, &variant.content)?;
-        for game in variant.games_done..total {
-            if CANCEL.load(Ordering::Relaxed) {
-                return Ok(format!("Slot simulation cancelled after {} games; it can be resumed from MaMo.", played));
-            }
-            let line = format!(
-                "Card {} of {} ({}) · game {} of {}{}",
-                ci + 1,
-                cards,
-                variant.candidate_name,
-                game + 1,
-                total,
-                eta_text(started.elapsed(), played, games_left)
-            );
-            set_progress(&line);
-            log(&line);
+    let run = Run {
+        manifest: &manifest,
+        decks: &decks,
+        opponents: &opponents,
+        deck_dir: &guard.dir,
+        gamelog_dir: &gamelog_dir,
+        java: &java,
+        jar: &jar,
+        client: &client,
+        token: &token,
+        base: &base,
+        tag: &tag,
+        log,
+        next: AtomicUsize::new(0),
+        pending,
+        played: AtomicU32::new(0),
+        games_left: AtomicU32::new(games_left),
+        started: Instant::now(),
+        stop: AtomicBool::new(false),
+    };
+    // Workers share this task (no spawn): they mostly wait on Forge processes and uploads
+    let results = futures_util::future::join_all((0..workers).map(|_| run.worker())).await;
+    let played = run.played.load(Ordering::Relaxed);
+    drop(guard);
+    if let Some(err) = results.into_iter().find_map(|r| r.err()) {
+        return Err(err);
+    }
+    if CANCEL.load(Ordering::Relaxed) {
+        return Ok(format!("Slot simulation cancelled after {} games; it can be resumed from MaMo.", played));
+    }
+    Ok(format!("Slot simulation finished: {} games played. The results are in MaMo.", played))
+}
 
-            let seed = manifest.seed_base + i64::from(game);
-            let since = SystemTime::now();
-            let mut cmd = TokioCommand::new(&java);
-            cmd.arg("-Xmx4096m")
-                .arg("-Dfile.encoding=UTF-8")
-                .arg("-jar")
-                .arg(&jar)
-                .args(sim_args(&guard.dir, &deck, &opponents, manifest.draw_window, manifest.first_player, seed))
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .kill_on_drop(true);
-            if let Some(dir) = jar.parent() {
-                cmd.current_dir(dir);
-            }
-            hidden_window(&mut cmd);
-            let mut child = cmd.spawn().context("Could not start a Forge game")?;
-            let mut stdout_pipe = child.stdout.take().ok_or_else(|| anyhow!("Forge output is not readable"))?;
-            let reader = tokio::spawn(async move {
-                let mut out = String::new();
-                let _ = stdout_pipe.read_to_string(&mut out).await;
-                out
-            });
-            loop {
-                tokio::select! {
-                    status = child.wait() => {
-                        let status = status.context("Forge game process failed")?;
-                        if !status.success() {
-                            return Err(anyhow!("Forge stopped with status {:?} in game {} of {}", status.code(), game + 1, variant.candidate_name));
-                        }
-                        break;
+/// One game's end, as a worker sees it.
+enum GameEnd {
+    Uploaded,
+    /// The replay was lost or is another game's: play the same seed again
+    Retry(String),
+    Cancelled,
+}
+
+/// What the workers of one run share.
+struct Run<'a> {
+    manifest: &'a Manifest,
+    decks: &'a [String],
+    opponents: &'a [String],
+    deck_dir: &'a Path,
+    gamelog_dir: &'a Path,
+    java: &'a OsString,
+    jar: &'a Path,
+    client: &'a reqwest::Client,
+    token: &'a str,
+    base: &'a str,
+    tag: &'a str,
+    log: &'a dyn Fn(&str),
+    /// Index into `pending` of the next candidate a free worker takes
+    next: AtomicUsize,
+    /// The candidates that still have games, in order
+    pending: Vec<usize>,
+    played: AtomicU32,
+    games_left: AtomicU32,
+    started: Instant,
+    /// Set when a worker fails, so the others stop after their current game
+    stop: AtomicBool,
+}
+
+impl Run<'_> {
+    fn halted(&self) -> bool {
+        CANCEL.load(Ordering::Relaxed) || self.stop.load(Ordering::Relaxed)
+    }
+
+    /// Takes candidates one after another until none is left; plays each one's games in order.
+    async fn worker(&self) -> Result<()> {
+        let outcome = self.work().await;
+        if outcome.is_err() {
+            self.stop.store(true, Ordering::Relaxed);
+        }
+        outcome
+    }
+
+    async fn work(&self) -> Result<()> {
+        loop {
+            let Some(&ci) = self.pending.get(self.next.fetch_add(1, Ordering::Relaxed)) else {
+                return Ok(());
+            };
+            let variant = &self.manifest.variants[ci];
+            let total = self.manifest.games_per_candidate;
+            for game in variant.games_done..total {
+                let mut attempt = 1;
+                loop {
+                    if self.halted() {
+                        return Ok(());
                     }
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => {
-                        if CANCEL.load(Ordering::Relaxed) {
-                            let _ = child.kill().await;
-                            return Ok(format!("Slot simulation cancelled after {} games; it can be resumed from MaMo.", played));
+                    match self.play(ci, game).await? {
+                        GameEnd::Uploaded => break,
+                        GameEnd::Cancelled => return Ok(()),
+                        GameEnd::Retry(reason) if attempt < ATTEMPTS_PER_GAME => {
+                            warn!("[slot-experiment] {} game {}: {}; playing it again", variant.candidate_name, game + 1, reason);
+                            attempt += 1;
+                        }
+                        GameEnd::Retry(reason) => {
+                            return Err(anyhow!("{} in game {} of {}", reason, game + 1, variant.candidate_name));
                         }
                     }
                 }
             }
-            let stdout = reader.await.unwrap_or_default();
-            let replay_path = replay_path_from_stdout(&stdout)
-                .filter(|p| p.exists())
-                .or_else(|| newest_replay_since(&gamelog_dir, since))
-                .ok_or_else(|| anyhow!("Forge wrote no replay for game {} of {}", game + 1, variant.candidate_name))?;
-
-            let text = std::fs::read_to_string(&replay_path)
-                .with_context(|| format!("Could not read {}", replay_path.display()));
-            // Synthetic games never stay in the gamelogs folder, uploaded or not: the game log
-            // watcher would otherwise send them to the user's real game history. A game that fails
-            // to upload is not counted, so a resumed run plays the same index (and seed) again.
-            remove_game_files(&replay_path);
-            let mut replay: serde_json::Value = serde_json::from_str(&text?).context("The replay is not valid JSON")?;
-            strip_views(&mut replay);
-            let body = serde_json::json!({
-                "candidateOracleId": variant.candidate_oracle_id,
-                "gameIndex": game,
-                "parsedReplay": replay,
-            });
-            let response = client.post(format!("{}/game", base)).bearer_auth(&token).json(&body).send().await
-                .context("Could not upload the game to MaMo")?;
-            if !response.status().is_success() {
-                return Err(backend_error(response).await);
-            }
-            played += 1;
-            games_left = games_left.saturating_sub(1);
-            info!("[slot-experiment] {} game {} uploaded", variant.candidate_name, game + 1);
         }
     }
-    drop(guard);
-    Ok(format!("Slot simulation finished: {} games played. The results are in MaMo.", played))
+
+    /// Plays game `game` of candidate `ci` with seed `seedBase + game` and uploads it.
+    async fn play(&self, ci: usize, game: u32) -> Result<GameEnd> {
+        let variant = &self.manifest.variants[ci];
+        let played = self.played.load(Ordering::Relaxed);
+        let line = format!(
+            "Card {} of {} ({}) · game {} of {}{}",
+            ci + 1,
+            self.manifest.variants.len(),
+            variant.candidate_name,
+            game + 1,
+            self.manifest.games_per_candidate,
+            eta_text(self.started.elapsed(), played, self.games_left.load(Ordering::Relaxed))
+        );
+        set_progress(&line);
+        (self.log)(&line);
+
+        let seed = self.manifest.seed_base + i64::from(game);
+        let since = SystemTime::now();
+        let mut cmd = TokioCommand::new(self.java);
+        cmd.arg("-Xmx4096m")
+            .arg("-Dfile.encoding=UTF-8")
+            .arg("-jar")
+            .arg(self.jar)
+            .args(sim_args(self.deck_dir, &self.decks[ci], self.opponents, self.manifest.draw_window, self.manifest.first_player, seed))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        if let Some(dir) = self.jar.parent() {
+            cmd.current_dir(dir);
+        }
+        hidden_window(&mut cmd);
+        let mut child = cmd.spawn().context("Could not start a Forge game")?;
+        let mut stdout_pipe = child.stdout.take().ok_or_else(|| anyhow!("Forge output is not readable"))?;
+        let reader = tokio::spawn(async move {
+            let mut out = String::new();
+            let _ = stdout_pipe.read_to_string(&mut out).await;
+            out
+        });
+        loop {
+            tokio::select! {
+                status = child.wait() => {
+                    let status = status.context("Forge game process failed")?;
+                    if !status.success() {
+                        return Err(anyhow!("Forge stopped with status {:?} in game {} of {}", status.code(), game + 1, variant.candidate_name));
+                    }
+                    break;
+                }
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                    if self.halted() {
+                        let _ = child.kill().await;
+                        return Ok(GameEnd::Cancelled);
+                    }
+                }
+            }
+        }
+        let stdout = reader.await.unwrap_or_default();
+        let Some(replay_path) = replay_path_from_stdout(&stdout)
+            .filter(|p| p.exists())
+            .or_else(|| newest_replay_since(self.gamelog_dir, since))
+        else {
+            return Ok(GameEnd::Retry("Forge wrote no replay".to_string()));
+        };
+
+        let text = std::fs::read_to_string(&replay_path);
+        // Synthetic games never stay in the gamelogs folder, uploaded or not: the game log
+        // watcher would otherwise send them to the user's real game history. A game that fails
+        // to upload is not counted, so a resumed run plays the same index (and seed) again.
+        remove_game_files(&replay_path);
+        let Ok(text) = text else {
+            return Ok(GameEnd::Retry("the replay disappeared before it was read".to_string()));
+        };
+        let mut replay: serde_json::Value = serde_json::from_str(&text).context("The replay is not valid JSON")?;
+        let prefix = format!("exp_{}_c{}", self.tag, ci + 1);
+        if !replay_is_variant(&replay, &prefix) {
+            return Ok(GameEnd::Retry("the replay file belonged to another game".to_string()));
+        }
+        strip_views(&mut replay);
+        let body = serde_json::json!({
+            "candidateOracleId": variant.candidate_oracle_id,
+            "gameIndex": game,
+            "parsedReplay": replay,
+        });
+        let response = self
+            .client
+            .post(format!("{}/game", self.base))
+            .bearer_auth(self.token)
+            .json(&body)
+            .send()
+            .await
+            .context("Could not upload the game to MaMo")?;
+        if !response.status().is_success() {
+            return Err(backend_error(response).await);
+        }
+        self.played.fetch_add(1, Ordering::Relaxed);
+        let _ = self.games_left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(1)));
+        info!("[slot-experiment] {} game {} uploaded", variant.candidate_name, game + 1);
+        Ok(GameEnd::Uploaded)
+    }
 }
 
 #[cfg(test)]
@@ -393,7 +554,7 @@ mod tests {
         let text: Vec<String> = args.iter().map(|a| a.to_string_lossy().to_string()).collect();
         assert_eq!(
             text,
-            ["sim", "-D", "tmp", "-d", "v 1.dck", "o1.dck", "o2.dck", "-n", "1", "-f", "commander", "-c", "600", "-g", "18", "-fp", "3", "-ss", "1007"]
+            ["sim", "-D", "tmp", "-d", "v 1.dck", "o1.dck", "o2.dck", "-n", "1", "-f", "commander", "-c", "300", "-g", "18", "-fp", "3", "-ss", "1007"]
         );
     }
 
@@ -410,6 +571,26 @@ mod tests {
         let mut v = serde_json::json!({ "meta": {}, "views_l2": [1, 2] });
         strip_views(&mut v);
         assert_eq!(v, serde_json::json!({ "meta": {} }));
+    }
+
+    #[test]
+    fn workers_follow_cpus_and_remaining_candidates() {
+        assert_eq!(worker_count(8, 5), 3);
+        assert_eq!(worker_count(4, 5), 2);
+        assert_eq!(worker_count(1, 5), 1);
+        assert_eq!(worker_count(16, 2), 2);
+        assert_eq!(worker_count(8, 0), 1);
+    }
+
+    #[test]
+    fn a_replay_belongs_to_the_candidate_whose_deck_played() {
+        let replay = serde_json::json!({ "meta": { "players": {
+            "P1": { "deck_name": "exp_9103837d_c2 Type-03 Borg Vessel" },
+            "P2": { "deck_name": "exp_9103837d_s2 World Shaper" }
+        } } });
+        assert!(replay_is_variant(&replay, "exp_9103837d_c2"));
+        assert!(!replay_is_variant(&replay, "exp_9103837d_c1"));
+        assert!(!replay_is_variant(&serde_json::json!({ "meta": {} }), "exp_9103837d_c2"));
     }
 
     #[test]
