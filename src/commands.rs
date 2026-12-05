@@ -130,8 +130,7 @@ pub async fn handle_command_with_logger(deeplink: &Deeplink, log_collector: Opti
             log("Updating authentication token from deeplink parameter...");
             match Settings::load() {
                 Ok(mut settings) => {
-                    settings.auth_token = Some(token.clone());
-                    settings.gamelog_config.auth_token = Some(token.clone());
+                    settings.store_deeplink_token(token);
                     if let Err(e) = settings.save() {
                         error!("Failed to save auto-loaded token: {}", e);
                         log(&format!("Failed to save auth token: {}", e));
@@ -950,9 +949,8 @@ async fn handle_auth(deeplink: &Deeplink) -> CommandResult {
         }
     };
 
-    // Store the token in both places
-    settings.auth_token = Some(token.clone());
-    settings.gamelog_config.auth_token = Some(token);
+    // A Connector token goes to both places; a website login never replaces a stored Connector token
+    settings.store_deeplink_token(&token);
 
     // Save settings
     if let Err(e) = settings.save() {
@@ -961,6 +959,8 @@ async fn handle_auth(deeplink: &Deeplink) -> CommandResult {
     }
 
     info!("Auth token saved successfully");
+    // A slot simulation that stopped because the Connector was signed out continues now
+    crate::slot_experiment::reconnected();
     CommandResult::AuthTokenSaved("Authentication token saved successfully! Game log uploads are now enabled.".to_string())
 }
 

@@ -226,7 +226,39 @@ fn persist_slot(slot: &mut Option<String>, account: &str, store: &dyn SecretStor
     }
 }
 
+/// A token minted by "Connect MaMo Connector" on the website. It never expires; a website login
+/// (a JWT that other deeplinks carry) expires after 7 days.
+pub fn is_connector_token(token: &str) -> bool {
+    token.starts_with("pat_")
+}
+
 impl Settings {
+    /// Stores a token that came with a deeplink. A website login only replaces the session token:
+    /// it never replaces a stored Connector token in the game log slot, which uploads and slot
+    /// simulations rely on long after the login has expired.
+    pub fn store_deeplink_token(&mut self, token: &str) {
+        self.auth_token = Some(token.to_string());
+        let keeps_connector_token = !is_connector_token(token)
+            && self.gamelog_config.auth_token.as_deref().is_some_and(is_connector_token);
+        if !keeps_connector_token {
+            self.gamelog_config.auth_token = Some(token.to_string());
+        }
+    }
+
+    /// The tokens to try for calls MaMo also takes a Connector token for, best first: a Connector
+    /// token, then a login that hasn't expired. Empty when the Connector has to be connected again.
+    pub fn connector_tokens(&self) -> Vec<String> {
+        let mut tokens: Vec<String> = Vec::new();
+        for token in [&self.gamelog_config.auth_token, &self.auth_token].into_iter().flatten() {
+            if !token.is_empty() && !tokens.contains(token) {
+                tokens.push(token.clone());
+            }
+        }
+        tokens.retain(|t| is_connector_token(t) || !crate::deck::jwt_is_expired(t));
+        tokens.sort_by_key(|t| !is_connector_token(t));
+        tokens
+    }
+
     /// Fills the in-memory tokens from `store`; returns true when plaintext tokens from the
     /// settings file were moved into it and the file needs rewriting.
     fn hydrate_secrets(&mut self, store: &dyn SecretStore) -> bool {
@@ -410,6 +442,41 @@ fn uuid_v4() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A JWT whose payload says it expired (or expires) at `exp`
+    fn jwt(exp: i64) -> String {
+        use base64::Engine;
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!("{{\"exp\":{}}}", exp));
+        format!("h.{}.s", payload)
+    }
+
+    #[test]
+    fn a_website_login_never_replaces_the_connector_token() {
+        let mut settings = Settings::default();
+        settings.store_deeplink_token("pat_abc");
+        assert_eq!(settings.gamelog_config.auth_token.as_deref(), Some("pat_abc"));
+        let login = jwt(chrono::Utc::now().timestamp() + 3600);
+        settings.store_deeplink_token(&login);
+        assert_eq!(settings.auth_token.as_deref(), Some(login.as_str()));
+        assert_eq!(settings.gamelog_config.auth_token.as_deref(), Some("pat_abc"));
+        // A new Connector token replaces the old one everywhere
+        settings.store_deeplink_token("pat_new");
+        assert_eq!(settings.gamelog_config.auth_token.as_deref(), Some("pat_new"));
+        assert_eq!(settings.auth_token.as_deref(), Some("pat_new"));
+    }
+
+    #[test]
+    fn connector_tokens_put_the_connector_token_first_and_drop_expired_logins() {
+        let mut settings = Settings::default();
+        let live = jwt(chrono::Utc::now().timestamp() + 3600);
+        let expired = jwt(chrono::Utc::now().timestamp() - 60);
+        settings.auth_token = Some("pat_x".into());
+        settings.gamelog_config.auth_token = Some(live.clone());
+        assert_eq!(settings.connector_tokens(), vec!["pat_x".to_string(), live]);
+        settings.auth_token = Some(expired.clone());
+        settings.gamelog_config.auth_token = Some(expired);
+        assert!(settings.connector_tokens().is_empty());
+    }
 
     #[test]
     fn test_saved_link_creation() {

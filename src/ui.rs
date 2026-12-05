@@ -528,6 +528,39 @@ fn is_deckless_evaluation_action(action: &str, has_deck_reference: bool) -> bool
     !has_deck_reference && matches!(action, "playtest" | "launch-forge" | "launchforge" | "simulate")
 }
 
+/// A slot simulation that stopped because the Connector was signed out: how to reconnect (the run
+/// then continues by itself) and a "Try again" button. Returns the deeplink to run again, if clicked.
+fn render_slot_experiment_paused_card(ui: &mut egui::Ui) -> Option<String> {
+    let (experiment_id, deck_id) = crate::slot_experiment::PAUSED_SIGNED_OUT.lock().ok()?.clone()?;
+    let mut again = None;
+    egui::Frame::default()
+        .fill(egui::Color32::from_rgb(253, 246, 236))
+        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(230, 190, 140)))
+        .rounding(spacing::SPACE_6)
+        .inner_margin(egui::Margin::symmetric(spacing::SPACE_10, spacing::SPACE_8))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new("Slot simulation paused: the Connector is no longer signed in to MaMo").strong());
+            ui.label(
+                egui::RichText::new(
+                    "Open MaMo and click \"Re-connect MaMo Connector\" in the menu. The simulation then continues by itself where it stopped.",
+                )
+                .small(),
+            );
+            ui.horizontal(|ui| {
+                if ui.button("Open MaMo").clicked() {
+                    // No "&" in the URL: cmd's start would split the command there
+                    let url = format!("{}/DeckOverview?deckId={}", MAMO_WEBSITE_URL, deck_id);
+                    let _ = std::process::Command::new("cmd").args(["/c", "start", &url]).spawn();
+                }
+                if ui.button("Try again").on_hover_text("Continue now with the sign-in the Connector has").clicked() {
+                    again = Some(crate::slot_experiment::resume_deeplink(&experiment_id, &deck_id));
+                }
+            });
+        });
+    ui.add_space(spacing::SPACE_4);
+    again
+}
+
 /// While a slot simulation runs: a card under the status strip on every tab with the games done,
 /// a progress bar, the time left, the games being played right now and a Cancel button.
 fn render_slot_experiment_card(ui: &mut egui::Ui) {
@@ -1496,6 +1529,8 @@ struct LauncherApp {
     last_pending_check: Instant,
     /// Whether we have a pending initial deeplink to process (set once, consumed on first update)
     pending_initial_deeplink: Option<Deeplink>,
+    /// A slot simulation deeplink to run on the next frame ("Try again" on the paused card)
+    slot_resume_requested: Option<String>,
     /// PID of Forge launcher process (may exit quickly if forge.exe is a wrapper)
     forge_pid: Arc<Mutex<Option<u32>>>,
     /// When Forge monitoring started (for startup grace period)
@@ -1832,6 +1867,7 @@ impl LauncherApp {
             settings: Arc::new(Mutex::new(settings)),
             last_pending_check: Instant::now(),
             pending_initial_deeplink,
+            slot_resume_requested: None,
             forge_pid: Arc::new(Mutex::new(None)),
             forge_monitoring_since: Arc::new(Mutex::new(None)),
             forge_window_seen: false,
@@ -1888,6 +1924,17 @@ impl eframe::App for LauncherApp {
             if forge_running {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.confirm_action = Some(ConfirmAction::CloseWhileForgeRunning);
+            }
+        }
+
+        // A slot simulation paused for sign-in continues once the Connector is connected again,
+        // or when its "Try again" button was clicked
+        if let Some(link) = crate::slot_experiment::take_resume_deeplink().or_else(|| self.slot_resume_requested.take()) {
+            if let Some(deeplink) = crate::deeplink::parse_deeplink_url(&link) {
+                if let Ok(mut log) = self.activity_log.lock() {
+                    log.log_info("Continuing the slot simulation…");
+                }
+                self.process_deeplink_with_progress(deeplink, ctx);
             }
         }
 
@@ -2539,6 +2586,11 @@ impl eframe::App for LauncherApp {
                 }
                 ui.add_space(spacing::SPACE_4);
                 render_slot_experiment_card(ui);
+                if !crate::slot_experiment::RUNNING.load(Ordering::Relaxed) {
+                    if let Some(link) = render_slot_experiment_paused_card(ui) {
+                        self.slot_resume_requested = Some(link);
+                    }
+                }
                 ui.separator();
 
                 // Tab content

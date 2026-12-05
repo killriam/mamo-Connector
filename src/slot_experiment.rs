@@ -258,14 +258,68 @@ async fn backend_error(response: reqwest::Response) -> anyhow::Error {
         .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
         .unwrap_or(text);
     if status.as_u16() == 401 {
-        anyhow!("Authentication failed. Please re-authenticate the Connector from MaMo.")
+        anyhow::Error::new(SignedOut)
     } else {
         anyhow!("{} ({})", message, status)
     }
 }
 
-/// Runs the whole experiment; returns the closing message.
+/// MaMo refused every token the Connector has: it has to be connected again.
+#[derive(Debug)]
+pub struct SignedOut;
+
+impl std::fmt::Display for SignedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the Connector is no longer signed in to MaMo. Click \"Re-connect MaMo Connector\" in the MaMo menu: the simulation then continues by itself."
+        )
+    }
+}
+
+impl std::error::Error for SignedOut {}
+
+/// The run (experiment id, deck id) that stopped because the Connector was signed out; it
+/// continues as soon as a new Connector token arrives.
+pub static PAUSED_SIGNED_OUT: Mutex<Option<(String, String)>> = Mutex::new(None);
+/// Set by `reconnected`: the UI starts this run again on its next frame.
+static RESUME_NOW: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+/// Called when a Connector token was saved: hands a run paused for sign-in to the UI to resume.
+pub fn reconnected() {
+    let paused = PAUSED_SIGNED_OUT.lock().ok().and_then(|mut p| p.take());
+    if let (Some(run), Ok(mut now)) = (paused, RESUME_NOW.lock()) {
+        *now = Some(run);
+    }
+}
+
+/// The deeplink of a run to resume after a reconnect, once.
+pub fn take_resume_deeplink() -> Option<String> {
+    let (experiment_id, deck_id) = RESUME_NOW.lock().ok()?.take()?;
+    Some(resume_deeplink(&experiment_id, &deck_id))
+}
+
+pub fn resume_deeplink(experiment_id: &str, deck_id: &str) -> String {
+    format!("mamoConnector://simulate-experiment/{}?deckId={}", experiment_id, deck_id)
+}
+
+/// Runs the whole experiment; returns the closing message. A run stopped because the Connector is
+/// signed out is remembered, so connecting again continues it (`reconnected`).
 pub async fn run(experiment_id: &str, deck_id: &str, log: &dyn Fn(&str)) -> Result<String> {
+    let outcome = run_experiment(experiment_id, deck_id, log).await;
+    if let Err(e) = &outcome {
+        if e.is::<SignedOut>() {
+            if let Ok(mut paused) = PAUSED_SIGNED_OUT.lock() {
+                *paused = Some((experiment_id.to_string(), deck_id.to_string()));
+            }
+        }
+    } else if let Ok(mut paused) = PAUSED_SIGNED_OUT.lock() {
+        *paused = None;
+    }
+    outcome
+}
+
+async fn run_experiment(experiment_id: &str, deck_id: &str, log: &dyn Fn(&str)) -> Result<String> {
     if RUNNING.swap(true, Ordering::Relaxed) {
         return Err(anyhow!("A slot simulation is already running. Cancel it first."));
     }
@@ -274,12 +328,6 @@ pub async fn run(experiment_id: &str, deck_id: &str, log: &dyn Fn(&str)) -> Resu
     let guard = RunGuard { dir: std::env::temp_dir().join(format!("mamo-exp-{}", file_safe(&tag))) };
 
     let settings = Settings::load()?;
-    let token = settings
-        .auth_token
-        .clone()
-        .or(settings.gamelog_config.auth_token.clone())
-        .filter(|t| !t.is_empty())
-        .ok_or_else(|| anyhow!("Not authenticated. Connect the Connector to MaMo first."))?;
     let base = format!(
         "{}/api/deck/{}/simulation/experiment/{}",
         settings.gamelog_config.api_url, deck_id, experiment_id
@@ -287,11 +335,24 @@ pub async fn run(experiment_id: &str, deck_id: &str, log: &dyn Fn(&str)) -> Resu
     let client = reqwest::Client::new();
 
     log("Loading the slot simulation from MaMo…");
-    let response = client.get(format!("{}/manifest", base)).bearer_auth(&token).send().await
-        .context("Could not reach MaMo")?;
-    if !response.status().is_success() {
-        return Err(backend_error(response).await);
+    // The Connector token first, then a website login that hasn't expired; the one MaMo accepts
+    // for the manifest is used for the whole run
+    let mut accepted = None;
+    for candidate in settings.connector_tokens() {
+        let response = client.get(format!("{}/manifest", base)).bearer_auth(&candidate).send().await
+            .context("Could not reach MaMo")?;
+        if response.status().as_u16() == 401 {
+            continue;
+        }
+        if !response.status().is_success() {
+            return Err(backend_error(response).await);
+        }
+        accepted = Some((candidate, response));
+        break;
     }
+    let Some((token, response)) = accepted else {
+        return Err(anyhow::Error::new(SignedOut));
+    };
     let manifest: Manifest = response.json().await.context("The simulation manifest could not be read")?;
     if manifest.experiment_id != experiment_id {
         return Err(anyhow!("MaMo answered with another experiment ({})", manifest.experiment_id));
@@ -630,6 +691,17 @@ mod tests {
         assert_eq!(worker_count(1, 5), 1);
         assert_eq!(worker_count(16, 2), 2);
         assert_eq!(worker_count(8, 0), 1);
+    }
+
+    #[test]
+    fn a_run_paused_for_sign_in_resumes_once_after_a_reconnect() {
+        *PAUSED_SIGNED_OUT.lock().unwrap() = Some(("exp-1".into(), "deck-1".into()));
+        assert_eq!(take_resume_deeplink(), None, "nothing resumes before a reconnect");
+        reconnected();
+        assert_eq!(take_resume_deeplink().as_deref(), Some("mamoConnector://simulate-experiment/exp-1?deckId=deck-1"));
+        assert_eq!(take_resume_deeplink(), None);
+        assert!(PAUSED_SIGNED_OUT.lock().unwrap().is_none());
+        assert!(anyhow::Error::new(SignedOut).is::<SignedOut>());
     }
 
     #[test]
