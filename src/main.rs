@@ -160,6 +160,48 @@ async fn run() -> Result<()> {
     Ok(())
 }
 
+/// The Connector has no console window, so its log also goes to `%APPDATA%\MamoConnector\connector.log`
+/// (moved to `connector.previous.log` once it passes 5 MB), and a crash (panic) is written there with
+/// its backtrace before the process ends.
 fn init_logging() {
-    let _ = env_logger::builder().format_timestamp_secs().try_init();
+    const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+    let dir = dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("MamoConnector");
+    let _ = fs::create_dir_all(&dir);
+    let path = dir.join("connector.log");
+    if fs::metadata(&path).is_ok_and(|m| m.len() > MAX_LOG_BYTES) {
+        // Fails while another Connector instance has the file open; it then just keeps growing
+        let _ = fs::rename(&path, dir.join("connector.previous.log"));
+    }
+    let file = fs::OpenOptions::new().create(true).append(true).open(&path).ok();
+    let mut builder = env_logger::builder();
+    builder
+        .format_timestamp_secs()
+        .filter_level(log::LevelFilter::Warn)
+        .filter_module("mamo_connector", log::LevelFilter::Info)
+        .parse_default_env();
+    if let Some(file) = file {
+        builder.target(env_logger::Target::Pipe(Box::new(TeeLog(file))));
+    }
+    let _ = builder.try_init();
+
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        log::error!("CRASH: {}\n{}", info, std::backtrace::Backtrace::force_capture());
+        default_hook(info);
+    }));
+}
+
+/// Writes the log to the file and, for development runs from a console, to stderr.
+struct TeeLog(fs::File);
+
+impl std::io::Write for TeeLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::stderr().write_all(buf);
+        self.0.write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
 }

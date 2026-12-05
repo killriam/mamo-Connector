@@ -192,6 +192,15 @@ fn remove_game_files(replay: &Path) {
     }
 }
 
+/// This candidate's replay, or why the game has to be played again. Forge names replays by the
+/// second, so two parallel games ending in the same second write one file: it then holds the other
+/// game, or both mixed into invalid JSON (seen 2026-12-05, which stopped the whole run).
+fn variant_replay(text: &str, prefix: &str) -> std::result::Result<serde_json::Value, &'static str> {
+    let replay: serde_json::Value =
+        serde_json::from_str(text).map_err(|_| "the replay was not valid JSON (two games ended in the same second)")?;
+    if replay_is_variant(&replay, prefix) { Ok(replay) } else { Err("the replay file belonged to another game") }
+}
+
 /// Drops the screen-state views: the upload must stay small, and the metrics never read them.
 pub fn strip_views(replay: &mut serde_json::Value) {
     if let Some(map) = replay.as_object_mut() {
@@ -609,11 +618,10 @@ impl Run<'_> {
         let Ok(text) = text else {
             return Ok(GameEnd::Retry("the replay disappeared before it was read".to_string()));
         };
-        let mut replay: serde_json::Value = serde_json::from_str(&text).context("The replay is not valid JSON")?;
-        let prefix = format!("exp_{}_c{}", self.tag, ci + 1);
-        if !replay_is_variant(&replay, &prefix) {
-            return Ok(GameEnd::Retry("the replay file belonged to another game".to_string()));
-        }
+        let mut replay = match variant_replay(&text, &format!("exp_{}_c{}", self.tag, ci + 1)) {
+            Ok(replay) => replay,
+            Err(reason) => return Ok(GameEnd::Retry(reason.to_string())),
+        };
         strip_views(&mut replay);
         let body = serde_json::json!({
             "candidateOracleId": variant.candidate_oracle_id,
@@ -650,6 +658,16 @@ impl Run<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replay_mixed_from_two_games_is_played_again_not_fatal() {
+        let own = r#"{"meta":{"players":{"P1":{"deck_name":"exp_ab_c1 Krang"}}}}"#;
+        assert!(variant_replay(own, "exp_ab_c1").is_ok());
+        assert_eq!(variant_replay(own, "exp_ab_c2").err(), Some("the replay file belonged to another game"));
+        // What two same-second writers left behind: one document plus the tail of the longer one
+        let mixed = format!("{}{}", own, r#"ayed": 0, "land_count": 4}}}}"#);
+        assert!(variant_replay(&mixed, "exp_ab_c1").unwrap_err().contains("not valid JSON"));
+    }
 
     #[test]
     fn capabilities_need_all_three_options() {
