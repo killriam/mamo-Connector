@@ -1503,6 +1503,8 @@ struct Toast {
 }
 
 const TOAST_DURATION: std::time::Duration = std::time::Duration::from_secs(4);
+/// A `pending_command.txt` older than this is a leftover, never replayed (see `check_pending_commands`).
+const PENDING_COMMAND_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(120);
 
 struct LauncherApp {
     state: AppState,
@@ -2887,6 +2889,18 @@ impl LauncherApp {
     fn check_pending_commands(&mut self, ctx: &egui::Context) {
         let pending_path = crate::get_pending_command_path();
         if pending_path.exists() {
+            // The running Connector picks this file up within half a second, so an old one is a
+            // leftover (e.g. written while no Connector was running), not a click the user is
+            // waiting on. Replaying it would start Forge on a plain Connector start.
+            let age = std::fs::metadata(&pending_path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok());
+            if age.is_some_and(|a| a > PENDING_COMMAND_MAX_AGE) {
+                log::info!("Ignoring stale pending command ({}s old)", age.map_or(0, |a| a.as_secs()));
+                let _ = std::fs::remove_file(&pending_path);
+                return;
+            }
             if let Ok(content) = std::fs::read_to_string(&pending_path) {
                 let content = content.trim();
                 if !content.is_empty() {
@@ -3489,6 +3503,9 @@ impl LauncherApp {
         let mut action_cancel = false;
         let mut action_start_download = false;
         let mut action_apply_staged = false;
+        // Update Forge but don't launch it: the download keeps going in the background and
+        // `finalize_staged_forge_update_if_ready` installs it once Forge is closed.
+        let mut action_update_only = false;
         // Changed-decks step: continue the launch without (further) deck updates
         let mut action_skip_deck_updates = false;
         let mut action_update_decks = false;
@@ -3716,6 +3733,16 @@ impl LauncherApp {
                             if ui.button("Launch Without Updating").clicked() {
                                 action_launch_anyway = true;
                             }
+                            if ui
+                                .button(if is_staged { "Install Only" } else { "Update Only" })
+                                .on_hover_text("Get the new Forge version without starting Forge now")
+                                .clicked()
+                            {
+                                action_update_only = true;
+                                if !is_staged {
+                                    action_start_download = true;
+                                }
+                            }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let btn_text = if is_staged { "Install & Launch" } else { "Update & Launch" };
                                 let btn_fill = colors::PRIMARY_ACTION.lerp_to_gamma(egui::Color32::from_rgb(90, 175, 255), pulse);
@@ -3754,6 +3781,13 @@ impl LauncherApp {
                             if ui.button("Cancel").clicked() {
                                 cancelled.store(true, Ordering::Relaxed);
                                 action_cancel = true;
+                            }
+                            if ui
+                                .button("Don't Launch")
+                                .on_hover_text("Keep downloading in the background and install once Forge is closed, without starting Forge")
+                                .clicked()
+                            {
+                                action_update_only = true;
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.button("Launch Current Version").clicked() {
@@ -3837,6 +3871,11 @@ impl LauncherApp {
             return;
         }
 
+        if action_update_only && !action_start_download {
+            self.close_prelaunch_dialog_update_only();
+            return;
+        }
+
         if action_cancel {
             if let Some(ref d) = self.prelaunch_update_dialog {
                 if matches!(d.state, PreLaunchUpdateState::AlreadyRunningPrompt) {
@@ -3891,6 +3930,9 @@ impl LauncherApp {
                         result: Arc::new(Mutex::new(None)),
                     },
                 });
+                if action_update_only {
+                    self.close_prelaunch_dialog_update_only();
+                }
                 ctx.request_repaint();
                 return;
             }
@@ -3986,6 +4028,9 @@ impl LauncherApp {
                     result,
                 },
             });
+            if action_update_only {
+                self.close_prelaunch_dialog_update_only();
+            }
             ctx.request_repaint();
         }
     }
@@ -4438,6 +4483,29 @@ impl LauncherApp {
     /// `prelaunch_update_dialog`) is already mutably borrowed.
     fn ensure_forge_finalize_started(&self, ctx: &egui::Context) {
         ensure_forge_finalize_started(&self.forge_update_check, &self.forge_finalize_result, ctx);
+    }
+
+    /// "Update Only" in the pre-launch dialog: drop the pending launch but leave the update to
+    /// the background path. A download already running (the dialog's own thread or the
+    /// automatic one) keeps writing `forge_update_check.staged`, and
+    /// `finalize_staged_forge_update_if_ready` installs it once the dialog is gone and Forge is
+    /// closed. Nothing else reads the dialog's `result` slot, so dropping it here is safe.
+    fn close_prelaunch_dialog_update_only(&mut self) {
+        self.prelaunch_update_dialog = None;
+        if let Ok(mut s) = self.play_session.lock() {
+            *s = PlaySession::Watching;
+        }
+        if let Ok(mut l) = self.is_launching_selected_deck.lock() {
+            *l = false;
+        }
+        let msg = if crate::forge::is_forge_window_open() {
+            "Updating MaMo Forge without launching it — the update installs once Forge is closed."
+        } else {
+            "Updating MaMo Forge without launching it."
+        };
+        if let Ok(mut log) = self.activity_log.lock() {
+            log.log_info(msg);
+        }
     }
 
     /// Swaps a fully-downloaded, staged MaMo Forge update into place the moment Forge is

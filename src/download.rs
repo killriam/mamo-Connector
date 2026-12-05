@@ -966,6 +966,19 @@ pub fn cleanup_old_connector_backups() {
     }
 }
 
+/// Arguments for the relaunched Connector after a self-update: everything this process was
+/// started with, minus any `mamoConnector://` deeplink. That link was already handled when this
+/// process started (e.g. a playtest from the website, which launched Forge). Passing it on
+/// would make the restarted Connector run it a second time and start Forge again, even though
+/// no new request came in. Links that arrive while the Connector restarts still go through
+/// `pending_command.txt`.
+fn restart_args(args: impl IntoIterator<Item = String>) -> Vec<String> {
+    let prefix = crate::SCHEME.to_lowercase() + ":";
+    args.into_iter()
+        .filter(|a| !a.to_lowercase().starts_with(&prefix))
+        .collect()
+}
+
 /// Swaps the currently running Connector executable with `new_exe_path` and relaunches the app.
 pub fn apply_connector_update_and_restart(new_exe_path: &Path) -> Result<()> {
     let current_exe = std::env::current_exe().context("Failed to get current executable path")?;
@@ -980,7 +993,7 @@ pub fn apply_connector_update_and_restart(new_exe_path: &Path) -> Result<()> {
         // On Windows, a running executable can be renamed even while executing
         if let Err(e) = std::fs::rename(&current_exe, &old_backup) {
             log::warn!("Failed to rename running exe to .old ({e}); falling back to direct launch");
-            let args: Vec<String> = std::env::args().skip(1).collect();
+            let args = restart_args(std::env::args().skip(1));
             std::process::Command::new(new_exe_path)
                 .args(&args)
                 .spawn()
@@ -993,7 +1006,7 @@ pub fn apply_connector_update_and_restart(new_exe_path: &Path) -> Result<()> {
             log::warn!("Failed to copy new executable to {:?}: {e}; launching from updates dir", current_exe);
             // Restore original name if copy fails
             let _ = std::fs::rename(&old_backup, &current_exe);
-            let args: Vec<String> = std::env::args().skip(1).collect();
+            let args = restart_args(std::env::args().skip(1));
             std::process::Command::new(new_exe_path)
                 .args(&args)
                 .spawn()
@@ -1002,7 +1015,7 @@ pub fn apply_connector_update_and_restart(new_exe_path: &Path) -> Result<()> {
         }
 
         // Launch the updated executable in place
-        let args: Vec<String> = std::env::args().skip(1).collect();
+        let args = restart_args(std::env::args().skip(1));
         std::process::Command::new(&current_exe)
             .args(&args)
             .spawn()
@@ -1013,7 +1026,7 @@ pub fn apply_connector_update_and_restart(new_exe_path: &Path) -> Result<()> {
 
     #[cfg(not(windows))]
     {
-        let args: Vec<String> = std::env::args().skip(1).collect();
+        let args = restart_args(std::env::args().skip(1));
         std::process::Command::new(new_exe_path)
             .args(&args)
             .spawn()
@@ -1025,6 +1038,17 @@ pub fn apply_connector_update_and_restart(new_exe_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_args_drop_the_already_handled_deeplink() {
+        let args = vec![
+            "--flag".to_string(),
+            "mamoconnector://playtest/42abfaef?token=x".to_string(),
+            "mamoConnector://simulate-experiment/e1".to_string(),
+        ];
+        assert_eq!(restart_args(args), vec!["--flag".to_string()]);
+        assert!(restart_args(Vec::<String>::new()).is_empty());
+    }
 
     fn write_test_zip(dest_dir: &Path, entries: &[(&str, &[u8])]) -> PathBuf {
         let zip_path = dest_dir.join("test.zip");
