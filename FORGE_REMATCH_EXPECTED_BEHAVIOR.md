@@ -62,6 +62,13 @@ NewCardsSinceLastRevision=Captain Jean-Luc Picard; Displacer Kitten; Raff Capash
 **Please confirm:** a bare `1 Card Name` line without `|SET|number` is valid and resolves to a default printing.
 
 ### 2. An unknown card name fails loudly at launch
+
+> **Fixed in Forge `replay-Features` 2026-12-06.** Both `gui --deck…` and `sim -d` check every deck named on the command line once the card database has loaded, before any window opens. For each card the database can't resolve, Forge prints `Unknown card in deck "<deck name>": "<card name>"` to stderr. It then exits with code **3**.
+> **Timing:** the exit comes about 10–12 s after launch, because the card database has to load first. **Connector side, done (2026-12-06):** a launch still running after the 400 ms grace period is watched for 45 s. An error exit, or the `Unknown card in deck` line on stderr, is shown in the activity log and on the rematch card.
+> **Scope:** the check covers every seat's deck, not just seat 1. Forge's card names are English only, so a non-English name also fails.
+> **Also fixed:** names written as `Front // Back` (double-faced, adventure and battle cards, e.g. `Witch Enchanter // Witch-Blessed Meadow|MH3`) used to load as placeholders and were dropped silently. They now resolve by their front face. Lines starting with `//` in a deck are read as comments.
+> **Item 1 confirmation:** a bare `1 Card Name` line is valid and resolves to a default printing (verified 2026-11-29 with Fellwar Stone).
+> **Bug section question (new game started inside Forge):** the `--guarantee-cards-under-test` flag only ticks seat 1's checkbox once, at launch. After that the checkbox stays as the player left it for every new game started from the lobby. It unticks itself only when seat 1 switches to a deck without `CardsUnderTest=`.
 The player types the card name, and the Connector can't check it against Forge's card database. If a name doesn't match any card (a typo, a non-English name, an unreleased card), Forge should:
 
 - **Exit non-zero quickly** (well under a second is ideal, a few seconds is fine), and
@@ -72,6 +79,27 @@ What must **not** happen: Forge quietly drops the line and starts a 99-card game
 If failing fast at the CLI is hard to do, a stable one-line message in Forge's log that the Connector can read also works. Please tell us which you'll do.
 
 ### 3. Follow-up: rematch without closing Forge
+
+> **Built 2026-12-06 (Forge `replay-Features` + Connector).** An open Forge listens on a loopback port and writes `<port> <token>` to `forge-gui-instance.txt` in the user's temp folder. A later `gui ...` launch hands its arguments to that Forge and exits. **Exit codes:**
+> - **0** with `Forge handoff: the running Forge took over this launch` on stdout and stderr.
+> - **2** deck not found.
+> - **3** unknown card.
+> - **4** the player chose "Keep playing", or Forge is in an online game.
+>
+> **What the open Forge does:**
+> 1. Reloads the deck folders.
+> 2. Checks the decks.
+> 3. If a game is in progress, asks once ("Leave match" / "Keep playing"). A game the player leaves counts as a loss, with no win/lose screen and no achievements for it.
+> 4. Sets up the lobby (format, seats, names, `--guarantee-cards-under-test`) and presses Start.
+>
+> A launch without `--deck` only brings Forge to the front. A file left by a crashed Forge is ignored, because no one answers on its port.
+>
+> **Connector side:**
+> - Treats exit 0 with the `Forge handoff:` line as success. `already_running` is set and there is no new PID.
+> - While a Forge is listening, waits up to 120 s for its answer, since the player may be deciding.
+> - Enables "Start rematch" while such a Forge is open. With an older Forge it keeps the "close Forge first" rule.
+>
+> Verified with two real Forge processes, an in-process GUI harness (including a game waiting on a modal dialog), and `launch_forge_with_named_seats` against a real open Forge.
 Today the button stays disabled while Forge is running, because a running Forge doesn't see the new `.dck` and a second launch would start a second Forge. What we'd like:
 
 - **Single-instance handoff:** when a second `gui ...` launch finds Forge already running, it passes its arguments to the running instance and exits 0. The running instance then:

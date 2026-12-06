@@ -606,34 +606,67 @@ fn forge_launch_args_for_named_seats(
 /// this off the UI thread (spawn_blocking / a dedicated async verification step reported back
 /// through the same Arc<Mutex<_>> + request_repaint pattern the *_async launch methods already
 /// use) if 400ms ever proves noticeable in practice.
+///
+/// Two later Forge answers are handled as well (FORGE_REMATCH_EXPECTED_BEHAVIOR.md items 2 and 3):
+/// - An open Forge that takes the launch over (single-instance handoff) makes this process exit 0
+///   with a `Forge handoff:` line; that is a success with no new PID. While such a Forge is open
+///   (`forge_accepts_handoff`), the wait is long enough for it to answer, which can include the
+///   player deciding whether to leave the match in progress.
+/// - A deck with a card Forge doesn't know makes Forge exit with code 3 only once its card
+///   database has loaded, about 10 s in. A launch still running after the grace period is
+///   watched in the background for `LATE_FAILURE_WINDOW`; an error exit in that time is queued
+///   for the UI (`take_late_launch_failures`).
 fn spawn_and_verify(
     mut cmd: Command,
     success_message: impl Into<String>,
     deck_path: Option<String>,
     forge_path: String,
 ) -> Result<ForgeLaunchResult> {
-    use std::io::Read;
     use std::process::Stdio;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     const GRACE_PERIOD: Duration = Duration::from_millis(400);
 
     let success_message = success_message.into();
+    let handoff_possible = forge_accepts_handoff();
     cmd.stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
     let pid = child.id();
+    let started = Instant::now();
+    let stderr_lines = collect_stderr(&mut child);
 
-    std::thread::sleep(GRACE_PERIOD);
+    let wait = if handoff_possible { HANDOFF_WAIT } else { GRACE_PERIOD };
+    let exited = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(Some(status)),
+            Ok(None) if started.elapsed() >= wait => break Ok(None),
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => break Err(e),
+        }
+    };
 
-    match child.try_wait() {
+    match exited {
         Ok(Some(status)) => {
-            let mut stderr_output = String::new();
-            if let Some(mut stderr) = child.stderr.take() {
-                let _ = stderr.read_to_string(&mut stderr_output);
+            let lines = settled_lines(&stderr_lines);
+            if status.success() {
+                if let Some(line) = lines.iter().find(|l| l.contains(HANDOFF_MARKER)) {
+                    info!("{}", line);
+                    return Ok(handoff_result(deck_path, forge_path));
+                }
+                if started.elapsed() > GRACE_PERIOD {
+                    // A native launcher (forge.exe) that started Java and returned, during the
+                    // longer wait for a handoff answer: launched, as when it outlives the grace period.
+                    info!("{} (launcher returned) PID: {:?}", success_message, pid);
+                    watch_for_late_failure(child, stderr_lines, started);
+                    return Ok(ForgeLaunchResult::success(success_message, deck_path, Some(forge_path), Some(pid)));
+                }
             }
-            let detail = stderr_output.trim();
+            let detail = failure_detail(&lines);
+            let forge_refused = lines.iter().any(|l| LAUNCH_ERROR_PATTERNS.iter().any(|p| l.contains(p)));
             let message = if detail.is_empty() {
                 format!("Forge exited immediately (exit status: {})", status)
+            } else if forge_refused {
+                format!("Forge did not start the game: {}", detail)
             } else {
                 format!("Forge exited immediately: {}", detail)
             };
@@ -642,6 +675,7 @@ fn spawn_and_verify(
         }
         Ok(None) => {
             info!("{} PID: {:?}", success_message, pid);
+            watch_for_late_failure(child, stderr_lines, started);
             Ok(ForgeLaunchResult::success(
                 success_message,
                 deck_path,
@@ -659,6 +693,177 @@ fn spawn_and_verify(
                 Some(pid),
             ))
         }
+    }
+}
+
+/// Line Forge prints when an already open Forge took the launch over (single-instance handoff).
+const HANDOFF_MARKER: &str = "Forge handoff:";
+
+/// How long a launch waits for an open Forge to answer a handoff. The open Forge may first ask the
+/// player whether to leave the match in progress, so this is generous; it returns as soon as the
+/// launching process exits.
+const HANDOFF_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// How long after its start a launch is still watched for an error exit. Forge reports an unknown
+/// card only once its card database has loaded, about 10 s in on a typical machine.
+const LATE_FAILURE_WINDOW: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// Most stderr lines kept per launch (the last ones).
+const MAX_STDERR_LINES: usize = 200;
+
+/// Lines Forge prints for a launch it refuses; they make a better message than its whole stderr.
+const LAUNCH_ERROR_PATTERNS: &[&str] = &[
+    "Unknown card in deck",
+    "Deck not found",
+    "kept the current match",
+    "online game",
+    "stayed on its current screen",
+    "handoff failed",
+    "Unknown GUI option",
+];
+
+static LATE_LAUNCH_FAILURES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Launch failures found after the launch had already been reported as started (see
+/// `spawn_and_verify`). The UI shows and clears them.
+pub fn take_late_launch_failures() -> Vec<String> {
+    LATE_LAUNCH_FAILURES.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default()
+}
+
+/// The file an open Forge notes its handoff port in (Forge's `InstanceHandoff.instanceFile()`:
+/// `forge-gui-instance.txt` in the user's temp folder, which Java and Rust resolve alike).
+pub fn forge_instance_file() -> PathBuf {
+    std::env::temp_dir().join("forge-gui-instance.txt")
+}
+
+/// Cheap check for the UI (called every frame): a Forge that takes later launches over noted its
+/// port. A file left behind by a crashed Forge also counts here; see `forge_accepts_handoff`.
+pub fn forge_handoff_file_present() -> bool {
+    forge_instance_file().is_file()
+}
+
+/// True when an open Forge takes later launches over instead of a second Forge opening: something
+/// listens on the port its file names. A file left behind by a crashed Forge points at a port no
+/// one listens on, so a launch then does not wait for a handoff answer that never comes.
+pub fn forge_accepts_handoff() -> bool {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+    let Ok(text) = std::fs::read_to_string(forge_instance_file()) else {
+        return false;
+    };
+    let Some(port) = text.split_whitespace().next().and_then(|p| p.parse::<u16>().ok()) else {
+        return false;
+    };
+    let timeout = std::time::Duration::from_millis(300);
+    // Forge listens on Java's loopback address, normally 127.0.0.1 (::1 with IPv6 preferred).
+    TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), timeout).is_ok()
+        || TcpStream::connect_timeout(&SocketAddr::from((Ipv6Addr::LOCALHOST, port)), timeout).is_ok()
+}
+
+fn handoff_result(deck_path: Option<String>, forge_path: String) -> ForgeLaunchResult {
+    let mut result = ForgeLaunchResult::success(
+        "Forge was already open — the match was started there.",
+        deck_path,
+        Some(forge_path),
+        None, // the open Forge keeps its own PID; the launching process has exited
+    );
+    result.already_running = true;
+    result
+}
+
+/// Reads the child's stderr on a thread for as long as it is open (a full pipe would block Forge),
+/// keeping the last `MAX_STDERR_LINES` lines.
+fn collect_stderr(child: &mut std::process::Child) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+    use std::io::BufRead;
+    let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    if let Some(stderr) = child.stderr.take() {
+        let sink = std::sync::Arc::clone(&lines);
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stderr).lines() {
+                let Ok(line) = line else { break };
+                if let Ok(mut v) = sink.lock() {
+                    v.push(line);
+                    let excess = v.len().saturating_sub(MAX_STDERR_LINES);
+                    v.drain(..excess);
+                }
+            }
+        });
+    }
+    lines
+}
+
+/// The lines read so far, after a short pause so the reader catches up with an exited process.
+/// (No join: a launcher's child process can hold the pipe open after the launcher exits.)
+fn settled_lines(lines: &std::sync::Mutex<Vec<String>>) -> Vec<String> {
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    lines.lock().map(|v| v.clone()).unwrap_or_default()
+}
+
+/// Forge's own error lines for a refused launch if there are any, otherwise all of stderr.
+fn failure_detail(lines: &[String]) -> String {
+    let errors: Vec<&str> = lines
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| LAUNCH_ERROR_PATTERNS.iter().any(|p| l.contains(p)))
+        .collect();
+    if errors.is_empty() {
+        lines.join("\n").trim().to_string()
+    } else {
+        errors.join("\n")
+    }
+}
+
+/// Keeps watching a launch reported as started, until `LATE_FAILURE_WINDOW` after `started`: an
+/// error exit, or Forge's unknown-card line on stderr, is queued for `take_late_launch_failures`.
+/// The stderr check also covers a native launcher that returned 0 while the Java process it
+/// started (which shares the pipe) refused the deck.
+fn watch_for_late_failure(
+    mut child: std::process::Child,
+    stderr_lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    started: std::time::Instant,
+) {
+    std::thread::spawn(move || {
+        let mut exit_status = None;
+        loop {
+            if exit_status.is_none() {
+                match child.try_wait() {
+                    Ok(Some(status)) => exit_status = Some(status),
+                    Ok(None) => {}
+                    Err(_) => return,
+                }
+            }
+            let failed = exit_status.is_some_and(|s| !s.success());
+            let unknown_card = stderr_lines
+                .lock()
+                .map(|v| v.iter().any(|l| l.contains("Unknown card in deck")))
+                .unwrap_or(false);
+            if failed || unknown_card {
+                let lines = settled_lines(&stderr_lines);
+                let message = late_failure_message(&lines, exit_status);
+                error!("{}", message);
+                if let Ok(mut v) = LATE_LAUNCH_FAILURES.lock() {
+                    v.push(message);
+                }
+                return;
+            }
+            if started.elapsed() >= LATE_FAILURE_WINDOW {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    });
+}
+
+fn late_failure_message(lines: &[String], exit_status: Option<std::process::ExitStatus>) -> String {
+    let detail = failure_detail(lines);
+    if lines.iter().any(|l| l.contains("Unknown card in deck")) {
+        format!("Forge did not start the game. {detail} — check the card name (exact English name).")
+    } else if detail.is_empty() {
+        match exit_status {
+            Some(status) => format!("Forge closed during start-up (exit status: {status})."),
+            None => "Forge closed during start-up.".to_string(),
+        }
+    } else {
+        format!("Forge did not start the game: {detail}")
     }
 }
 
@@ -1530,6 +1735,74 @@ mod tests {
             spawn_and_verify(cmd, "launched", None, "test".to_string()).expect("spawn should succeed");
         assert!(result.success, "message was: {}", result.message);
         assert_eq!(result.message, "launched");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn spawn_and_verify_treats_a_handoff_to_the_open_forge_as_success() {
+        // What a second `gui` launch does when an open Forge takes it over: exit 0 at once with
+        // the handoff line on stderr.
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "echo Forge handoff: the running Forge took over this launch 1>&2 & exit 0"]);
+        let result = spawn_and_verify(cmd, "launched", Some("deck".into()), "test".to_string())
+            .expect("spawn should succeed");
+        assert!(result.success, "message was: {}", result.message);
+        assert!(result.already_running);
+        assert_eq!(result.pid, None, "the launching process is gone; the open Forge keeps its PID");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn spawn_and_verify_reports_a_refused_handoff_with_forges_reason() {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "echo noise 1>&2 & echo The player kept the current match open in Forge 1>&2 & exit 4"]);
+        let result = spawn_and_verify(cmd, "launched", None, "test".to_string()).expect("spawn should succeed");
+        assert!(!result.success);
+        assert!(result.message.contains("kept the current match"), "message was: {}", result.message);
+        assert!(!result.message.contains("noise"), "Forge's own reason replaces the rest of stderr: {}", result.message);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn spawn_and_verify_queues_an_unknown_card_reported_after_the_grace_period() {
+        // Forge reports an unknown card only after its card database loaded (~10 s); here ~1 s.
+        let mut cmd = Command::new("cmd");
+        cmd.args([
+            "/C",
+            "ping 127.0.0.1 -n 2 >nul & echo Unknown card in deck \"Late Test Deck\": \"Notacard Xyz\" 1>&2 & exit 3",
+        ]);
+        let result = spawn_and_verify(cmd, "launched", None, "test".to_string()).expect("spawn should succeed");
+        if !result.success {
+            // A Forge open on this machine makes the launch wait for its exit instead (handoff
+            // wait); the refusal is then reported right away rather than queued.
+            assert!(forge_accepts_handoff(), "only a handoff wait reports it at once: {}", result.message);
+            assert!(result.message.contains("Notacard Xyz"), "message was: {}", result.message);
+            return;
+        }
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut seen = Vec::new();
+        while std::time::Instant::now() < deadline {
+            seen.extend(take_late_launch_failures());
+            if seen.iter().any(|m| m.contains("Late Test Deck")) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let message = seen.iter().find(|m| m.contains("Late Test Deck")).expect("late failure queued");
+        assert!(message.contains("Notacard Xyz"), "message was: {message}");
+        assert!(message.contains("check the card name"), "message was: {message}");
+    }
+
+    #[test]
+    fn failure_detail_prefers_forges_error_lines() {
+        let lines: Vec<String> = ["Error handling registered!", "Unknown card in deck \"D\": \"X\"", "more noise"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(failure_detail(&lines), "Unknown card in deck \"D\": \"X\"");
+        let plain: Vec<String> = vec!["something broke".to_string()];
+        assert_eq!(failure_detail(&plain), "something broke");
     }
 
     #[test]

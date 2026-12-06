@@ -1929,6 +1929,15 @@ impl eframe::App for LauncherApp {
             }
         }
 
+        // Launches that failed after they were already reported as started, e.g. Forge refusing a
+        // deck with an unknown card once its card database has loaded (see spawn_and_verify).
+        for message in crate::forge::take_late_launch_failures() {
+            if let Ok(mut log) = self.activity_log.lock() {
+                log.log_error(&message);
+            }
+            self.rematch.error = Some(message);
+        }
+
         // A slot simulation paused for sign-in continues once the Connector is connected again,
         // or when its "Try again" button was clicked
         if let Some(link) = crate::slot_experiment::take_resume_deeplink().or_else(|| self.slot_resume_requested.take()) {
@@ -5206,7 +5215,11 @@ impl LauncherApp {
         }
 
         let session = self.play_session.lock().unwrap().clone();
-        let forge_busy = matches!(session, PlaySession::Launching | PlaySession::Playing);
+        let forge_open = matches!(session, PlaySession::Playing);
+        // An open Forge that takes launches over starts the rematch in its own window (it asks the
+        // player before leaving a game in progress); an older one would only start a second Forge.
+        let handoff = forge_open && crate::forge::forge_handoff_file_present();
+        let forge_busy = matches!(session, PlaySession::Launching) || (forge_open && !handoff);
         let is_launching = *self.is_launching_selected_deck.lock().unwrap();
 
         ui.group(|ui| {
@@ -5269,11 +5282,17 @@ impl LauncherApp {
                 if button.clicked() {
                     self.start_rematch(last.clone(), ctx);
                 }
-                if forge_busy {
+                if forge_busy && !matches!(session, PlaySession::Launching) {
                     ui.label(
-                        egui::RichText::new("Close Forge first — a running Forge doesn't pick up the changed deck.")
+                        egui::RichText::new("Close Forge first — this Forge version doesn't pick up the changed deck. Update Forge to rematch without closing it.")
                             .small()
                             .color(colors::WARNING),
+                    );
+                } else if handoff {
+                    ui.label(
+                        egui::RichText::new("Forge is open: the rematch starts there. Forge asks before it leaves a game in progress.")
+                            .small()
+                            .color(egui::Color32::GRAY),
                     );
                 }
             });
