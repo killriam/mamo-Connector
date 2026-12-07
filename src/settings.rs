@@ -142,6 +142,10 @@ pub struct Settings {
     /// are edited on MaMo, instead of only offering it at the next Forge launch.
     #[serde(default = "default_true")]
     pub auto_update_mamo_decks: bool,
+    /// Install Connector and MaMo Forge updates found by the 4-hourly check on their own while
+    /// Forge is closed. Off = the update is downloaded but waits for an "Install" click.
+    #[serde(default = "default_true")]
+    pub auto_install_updates: bool,
     /// The last MaMo account deck picked in the Play tab's "Your decks" selector, so a
     /// relaunch doesn't forget it. `None` for "— none —" explicitly picked, or never set.
     #[serde(default)]
@@ -175,6 +179,7 @@ impl Default for Settings {
             simulation_opponent_deck: default_simulation_opponent_deck(),
             sync_as_reference_decks: true,
             auto_update_mamo_decks: true,
+            auto_install_updates: true,
             last_selected_deck_id: None,
             proxy_printing_path: None,
             agent_access: Default::default(),

@@ -172,6 +172,8 @@ struct ForgeUpdateCheckState {
     /// the same update (e.g. the periodic tick and the pre-launch dialog both wanting to
     /// install the same staged download).
     finalizing: bool,
+    /// "Install now" was clicked for `staged` while automatic installs are off.
+    install_approved: bool,
 }
 
 /// The Play tab's "Rematch with a change" form: which card of the last launched deck to take
@@ -689,6 +691,32 @@ fn stem_matches_deck_name(stem: &str, deck_name: &str) -> bool {
     false
 }
 
+/// How often the Connector looks for a new Connector release and a new MaMo Forge build.
+const UPDATE_POLL_SECS: u64 = 4 * 60 * 60;
+/// Delay before the first update check after start-up, so it doesn't compete with start-up work.
+const UPDATE_POLL_STARTUP_DELAY_SECS: u64 = 5;
+
+/// What the Connector is doing that an update must not interrupt. A Connector update restarts
+/// the Connector (stopping game log watching and any download); a Forge update replaces the jar
+/// a running Forge or headless slot simulation is using.
+#[derive(Clone, Copy, Default)]
+struct UpdateBlockers {
+    forge_window_open: bool,
+    simulation_running: bool,
+    /// Launching, playing, scanning or uploading a game.
+    session_active: bool,
+    /// Pre-launch dialog open, a download, a check or a Forge install in flight.
+    other_work: bool,
+}
+
+impl UpdateBlockers {
+    /// Updates are installed only while nothing above is happening — automatically when the
+    /// setting allows it, otherwise the "Install" button is offered only then.
+    fn can_install(self) -> bool {
+        !(self.forge_window_open || self.simulation_running || self.session_active || self.other_work)
+    }
+}
+
 /// How often the background refresh checks MaMo for edited decks (same cadence as the gamelog scan).
 const CHANGED_DECKS_REFRESH_SECS: u64 = 300;
 
@@ -822,6 +850,7 @@ fn ensure_forge_finalize_started(
             // between the "not running" check and now) will simply be re-detected and
             // re-downloaded next check.
             s.staged = None;
+            s.install_approved = false;
         }
         ctx.request_repaint();
     });
@@ -1569,6 +1598,8 @@ struct LauncherApp {
     forge_local_decks: Vec<String>,
     /// Background version check result
     update_check: Arc<Mutex<UpdateCheckState>>,
+    /// When the next Connector + MaMo Forge update check runs (every `UPDATE_POLL_SECS`)
+    next_update_poll: Instant,
     /// Setup tab: local proxy-printing (print tool + Python venv) install state
     print_setup: Arc<Mutex<PrintSetupState>>,
     /// Live progress while an in-place Connector update download is running
@@ -1620,7 +1651,7 @@ struct LauncherApp {
 }
 
 impl LauncherApp {
-    fn new(state: AppState, ctx: egui::Context, runtime_handle: tokio::runtime::Handle) -> Self {
+    fn new(state: AppState, _ctx: egui::Context, runtime_handle: tokio::runtime::Handle) -> Self {
         // Load settings
         let mut settings = Settings::load().unwrap_or_default();
         
@@ -1797,62 +1828,15 @@ impl LauncherApp {
         // Clean up any stale .old backup binaries or unfinished .staged files
         crate::download::cleanup_old_connector_backups();
 
-        // Kick off background update check — doesn't block startup
+        // Update checks (Connector and MaMo Forge) run from the periodic tick: first a few
+        // seconds after start-up, then every UPDATE_POLL_SECS — see poll_for_updates.
         let update_check = Arc::new(Mutex::new(UpdateCheckState::default()));
         let connector_update_progress: Arc<Mutex<Option<DownloadProgress>>> = Arc::new(Mutex::new(None));
         let connector_update_cancelled = Arc::new(AtomicBool::new(false));
-        {
-            let update_check_bg = Arc::clone(&update_check);
-            let ctx_bg = ctx.clone();
-            let runtime_handle_bg = runtime_handle.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_secs(5));
-                runtime_handle_bg.block_on(async {
-                    if let Ok(asset) = crate::download::resolve_connector_release_asset().await {
-                        if is_newer_version(&asset.version, env!("CARGO_PKG_VERSION")) {
-                            let already_downloaded = crate::download::find_already_downloaded_connector_update(
-                                &crate::download::connector_updates_dir(),
-                                &asset,
-                            );
-                            if let Ok(mut s) = update_check_bg.lock() {
-                                s.available_version = Some(asset.version.clone());
-                                s.asset = Some(asset);
-                                if already_downloaded.is_some() {
-                                    s.staged_path = already_downloaded;
-                                }
-                            }
-                            ctx_bg.request_repaint();
-                        }
-                    }
-                });
-            });
-        }
-
-        // Kick off background MaMo Forge update check — only meaningful when the configured
-        // Forge install is the Connector's own managed download, not a user-provided one.
-        // Finding an update immediately starts downloading it too (see
-        // run_forge_update_check_and_download) — no click required; a click is only ever
-        // needed to dismiss an error or trigger an out-of-schedule "Check now".
         let forge_update_check = Arc::new(Mutex::new(ForgeUpdateCheckState::default()));
         let forge_update_progress: Arc<Mutex<Option<DownloadProgress>>> = Arc::new(Mutex::new(None));
         let forge_update_cancelled = Arc::new(AtomicBool::new(false));
         let forge_finalize_result = Arc::new(Mutex::new(None));
-        if is_connector_managed_forge(settings.forge_path.as_deref().unwrap_or(""), &forge_download_dir()) {
-            let forge_update_check_bg = Arc::clone(&forge_update_check);
-            let forge_update_progress_bg = Arc::clone(&forge_update_progress);
-            let forge_update_cancelled_bg = Arc::clone(&forge_update_cancelled);
-            let ctx_bg = ctx.clone();
-            let runtime_handle_bg = runtime_handle.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_secs(5));
-                runtime_handle_bg.block_on(run_forge_update_check_and_download(
-                    forge_update_check_bg,
-                    forge_update_progress_bg,
-                    forge_update_cancelled_bg,
-                    ctx_bg,
-                ));
-            });
-        }
 
         Self {
             state,
@@ -1885,6 +1869,7 @@ impl LauncherApp {
             scenario_picker: Arc::new(Mutex::new(ScenarioPickerState::default())),
             forge_local_decks: Vec::new(),
             update_check,
+            next_update_poll: Instant::now() + std::time::Duration::from_secs(UPDATE_POLL_STARTUP_DELAY_SECS),
             print_setup: Arc::new(Mutex::new(PrintSetupState {
                 ready: crate::proxy_setup::is_ready(),
                 ..Default::default()
@@ -2318,6 +2303,8 @@ impl eframe::App for LauncherApp {
         }
 
         self.maybe_refresh_changed_decks(ctx);
+        self.poll_for_updates(ctx);
+        self.apply_connector_update_if_idle(ctx);
 
         // Request a repaint in 500ms to keep checking for pending commands
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
@@ -2360,6 +2347,10 @@ impl eframe::App for LauncherApp {
                 ui.visuals_mut().override_text_color = Some(egui::Color32::BLACK);
                 ui.visuals_mut().panel_fill = egui::Color32::WHITE;
 
+                // Install gate shared by the Connector and Forge banners below
+                let auto_install = self.settings.lock().unwrap().auto_install_updates;
+                let can_install_now = self.update_blockers().can_install();
+
                 // Connector update banner (render even during setup wizard)
                 let (update_ver, staged_path, is_downloading, update_err, already_dismissed) = {
                     let s = self.update_check.lock().unwrap();
@@ -2379,13 +2370,22 @@ impl eframe::App for LauncherApp {
                             .inner_margin(egui::Margin::symmetric(spacing::SPACE_8, spacing::SPACE_4))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
+                                    let text = if can_install_now || !auto_install {
+                                        format!("✨ Update v{ver} ready")
+                                    } else {
+                                        format!("✨ Update v{ver} ready — installs automatically once Forge is closed")
+                                    };
                                     ui.label(
-                                        egui::RichText::new(format!("✨ Update v{ver} ready"))
+                                        egui::RichText::new(text)
                                             .color(egui::Color32::from_rgb(21, 87, 36))
                                             .small()
                                             .strong(),
                                     );
-                                    if ui.small_button("Restart Now").clicked() {
+                                    if ui
+                                        .add_enabled(can_install_now, egui::Button::new("Restart Now").small())
+                                        .on_disabled_hover_text("Close Forge and wait for running games or simulations to finish first")
+                                        .clicked()
+                                    {
                                         if let Err(e) = crate::download::apply_connector_update_and_restart(staged) {
                                             log::error!("Failed to restart and apply update: {e}");
                                             if let Ok(mut s) = self.update_check.lock() {
@@ -2530,6 +2530,19 @@ impl eframe::App for LauncherApp {
                                         if !prog.finished && ui.small_button("Cancel").clicked() {
                                             self.forge_update_cancelled.store(true, Ordering::Relaxed);
                                         }
+                                    }
+                                } else if forge_staged && !auto_install {
+                                    ui.label(
+                                        egui::RichText::new("⬆ MaMo Forge update ready")
+                                            .color(colors::INFO)
+                                            .small(),
+                                    );
+                                    if ui
+                                        .add_enabled(can_install_now, egui::Button::new("Install now").small())
+                                        .on_disabled_hover_text("Close Forge and wait for running games or simulations to finish first")
+                                        .clicked()
+                                    {
+                                        self.forge_update_check.lock().unwrap().install_approved = true;
                                     }
                                 } else if forge_staged {
                                     ui.label(
@@ -4368,14 +4381,18 @@ impl LauncherApp {
     /// "Check now" — runs the same check-and-auto-download `LauncherApp::new`'s 5s-after-startup
     /// timer already runs, on demand. Guarded by `busy` so a click while one's already in
     /// flight (background or otherwise) doesn't start a second, redundant fetch.
-    fn trigger_forge_update_check(&mut self, ctx: &egui::Context) {
+    /// `user_initiated` is false for the 4-hourly background poll, which leaves a dismissed
+    /// error banner dismissed.
+    fn trigger_forge_update_check(&mut self, ctx: &egui::Context, user_initiated: bool) {
         {
             let mut s = self.forge_update_check.lock().unwrap();
             if s.busy {
                 return;
             }
             s.busy = true;
-            s.dismissed = false;
+            if user_initiated {
+                s.dismissed = false;
+            }
         }
         *self.forge_update_progress.lock().unwrap() = None;
         let forge_update_check = Arc::clone(&self.forge_update_check);
@@ -4437,8 +4454,10 @@ impl LauncherApp {
         });
     }
 
-    /// "Check now" for MaMo Connector updates — runs on-demand GitHub release check.
-    fn trigger_connector_update_check(&mut self, ctx: &egui::Context) {
+    /// MaMo Connector release check — the Setup tab's "Check now" (`user_initiated`) and the
+    /// 4-hourly background poll. A background check only logs a failure (no error banner while
+    /// offline) and re-shows a dismissed banner only for a version it hasn't announced yet.
+    fn trigger_connector_update_check(&mut self, ctx: &egui::Context, user_initiated: bool) {
         {
             let mut s = self.update_check.lock().unwrap();
             if s.busy || s.is_downloading {
@@ -4465,9 +4484,11 @@ impl LauncherApp {
                                 if already_downloaded.is_some() {
                                     s.staged_path = already_downloaded;
                                 }
+                                if user_initiated || s.available_version.as_deref() != Some(asset.version.as_str()) {
+                                    s.dismissed = false;
+                                }
                                 s.available_version = Some(asset.version.clone());
                                 s.asset = Some(asset);
-                                s.dismissed = false;
                             } else {
                                 s.available_version = None;
                                 s.asset = None;
@@ -4475,10 +4496,12 @@ impl LauncherApp {
                         }
                     }
                     Err(e) => {
-                        log::error!("Connector update check failed: {e}");
+                        log::warn!("Connector update check failed: {e}");
                         if let Ok(mut s) = update_check.lock() {
                             s.busy = false;
-                            s.error = Some(e.to_string());
+                            if user_initiated {
+                                s.error = Some(e.to_string());
+                            }
                         }
                     }
                 }
@@ -4517,6 +4540,93 @@ impl LauncherApp {
         }
     }
 
+    /// What currently stops an update from being installed (see `UpdateBlockers`).
+    fn update_blockers(&self) -> UpdateBlockers {
+        let session_active = matches!(
+            *self.play_session.lock().unwrap(),
+            PlaySession::Launching | PlaySession::Playing | PlaySession::Scanning | PlaySession::Uploading
+        );
+        let forge = self.forge_update_check.lock().unwrap().clone();
+        let connector_downloading = self.update_check.lock().unwrap().is_downloading;
+        UpdateBlockers {
+            forge_window_open: crate::forge::is_forge_window_open(),
+            simulation_running: crate::slot_experiment::RUNNING.load(Ordering::Relaxed),
+            session_active: session_active || self.forge_monitoring_since.lock().unwrap().is_some(),
+            other_work: self.prelaunch_update_dialog.is_some()
+                || self.show_setup_wizard
+                || forge.busy
+                || forge.finalizing
+                || connector_downloading,
+        }
+    }
+
+    /// Every `UPDATE_POLL_SECS` (first shortly after start-up): looks for a new Connector release
+    /// and, for a Connector-managed Forge, a new MaMo Forge build. A Forge update found is
+    /// downloaded right away (see `run_forge_update_check_and_download`); installing either one
+    /// waits for an idle moment and, unless `auto_install_updates` is on, for a click.
+    fn poll_for_updates(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        if now < self.next_update_poll {
+            return;
+        }
+        self.next_update_poll = now + std::time::Duration::from_secs(UPDATE_POLL_SECS);
+
+        let connector_staged = self.update_check.lock().unwrap().staged_path.is_some();
+        if !connector_staged {
+            self.trigger_connector_update_check(ctx, false);
+        }
+
+        let forge_path = self.settings.lock().unwrap().forge_path.clone().unwrap_or_default();
+        let forge_pending = {
+            let s = self.forge_update_check.lock().unwrap();
+            // A staged build isn't installed yet, so a check would find it "missing" again
+            // and download it a second time.
+            s.staged.is_some() || s.finalizing
+        };
+        if is_connector_managed_forge(&forge_path, &forge_download_dir())
+            && !forge_pending
+            && self.prelaunch_update_dialog.is_none()
+        {
+            self.trigger_forge_update_check(ctx, false);
+        }
+    }
+
+    /// With `auto_install_updates` on: downloads a newly found Connector release and, once it is
+    /// downloaded and nothing is running (`UpdateBlockers::can_install`), restarts into it.
+    fn apply_connector_update_if_idle(&mut self, ctx: &egui::Context) {
+        if !self.settings.lock().unwrap().auto_install_updates {
+            return;
+        }
+        let (available, staged, downloading, busy, has_error) = {
+            let s = self.update_check.lock().unwrap();
+            (s.available_version.clone(), s.staged_path.clone(), s.is_downloading, s.busy, s.error.is_some())
+        };
+        let Some(version) = available else { return };
+        if downloading || busy {
+            return;
+        }
+        let Some(staged) = staged else {
+            // A failed download leaves `error` set; the next poll clears it and retries.
+            if !has_error {
+                self.trigger_connector_update_download(ctx);
+            }
+            return;
+        };
+        if !self.update_blockers().can_install() {
+            return;
+        }
+        log::info!("Installing MaMo Connector v{version} automatically and restarting");
+        if let Ok(mut log) = self.activity_log.lock() {
+            log.log_info(format!("Installing MaMo Connector v{version} — restarting…"));
+        }
+        if let Err(e) = crate::download::apply_connector_update_and_restart(&staged) {
+            log::error!("Failed to restart and apply update: {e}");
+            if let Ok(mut s) = self.update_check.lock() {
+                s.error = Some(format!("Restart failed: {e}"));
+            }
+        }
+    }
+
     /// Swaps a fully-downloaded, staged MaMo Forge update into place the moment Forge is
     /// confirmed not running — called from the same 500ms tick `check_pending_commands` already
     /// runs on. Unlike the old click-triggered `start_forge_update` this replaced, downloading
@@ -4528,11 +4638,20 @@ impl LauncherApp {
         if self.prelaunch_update_dialog.is_some() {
             return;
         }
-        if self.forge_update_check.lock().unwrap().staged.is_none() {
-            return;
+        {
+            let s = self.forge_update_check.lock().unwrap();
+            if s.staged.is_none() {
+                return;
+            }
+            // Ask mode: wait for the banner's "Install now" click. A finalize already in flight
+            // still gets its result collected below.
+            let auto = self.settings.lock().unwrap().auto_install_updates;
+            if !auto && !s.install_approved && !s.finalizing {
+                return;
+            }
         }
-        if crate::forge::is_forge_window_open() {
-            return; // still running — try again on the next tick
+        if crate::forge::is_forge_window_open() || crate::slot_experiment::RUNNING.load(Ordering::Relaxed) {
+            return; // Forge (or a headless simulation) is using the jar — try again next tick
         }
 
         self.ensure_forge_finalize_started(ctx);
@@ -7903,6 +8022,16 @@ impl LauncherApp {
                                             self.forge_update_cancelled.store(true, Ordering::Relaxed);
                                         }
                                     }
+                                } else if forge_staged && !self.settings.lock().unwrap().auto_install_updates {
+                                    ui.label(egui::RichText::new("Update ready").color(colors::INFO));
+                                    let can_install_now = self.update_blockers().can_install();
+                                    if ui
+                                        .add_enabled(can_install_now, egui::Button::new("Install now").small())
+                                        .on_disabled_hover_text("Close Forge and wait for running games or simulations to finish first")
+                                        .clicked()
+                                    {
+                                        self.forge_update_check.lock().unwrap().install_approved = true;
+                                    }
                                 } else if forge_staged {
                                     ui.label(egui::RichText::new("Update ready — installs automatically once Forge is closed").color(colors::INFO));
                                 } else if forge_busy {
@@ -7910,7 +8039,7 @@ impl LauncherApp {
                                 } else {
                                     ui.label(egui::RichText::new("MaMo Forge is up to date.").color(colors::SUCCESS));
                                     if ui.small_button("Check now").clicked() {
-                                        self.trigger_forge_update_check(ctx);
+                                        self.trigger_forge_update_check(ctx, true);
                                     }
                                 }
                             });
@@ -8053,10 +8182,25 @@ impl LauncherApp {
                         if is_busy {
                             ui.spinner();
                         } else if ui.small_button("Check now").clicked() {
-                            self.trigger_connector_update_check(ctx);
+                            self.trigger_connector_update_check(ctx, true);
                         }
                     }
                 });
+
+                ui.add_space(spacing::SPACE_4);
+                let mut auto_install = self.settings.lock().unwrap().auto_install_updates;
+                if ui
+                    .checkbox(&mut auto_install, "Install Connector and MaMo Forge updates automatically")
+                    .on_hover_text(
+                        "Checks for updates every 4 hours. Updates are only installed while Forge is closed \
+                         and no game or simulation is running. Turn off to be asked before each install.",
+                    )
+                    .changed()
+                {
+                    let mut settings = self.settings.lock().unwrap();
+                    settings.auto_install_updates = auto_install;
+                    let _ = settings.save();
+                }
 
                 if let Some(ref err) = update_err {
                     ui.add_space(spacing::SPACE_4);
@@ -8068,7 +8212,12 @@ impl LauncherApp {
                     ui.add_space(spacing::SPACE_6);
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(format!("v{ver} has been downloaded and is ready")).color(colors::SUCCESS));
-                        if ui.button("Restart & Apply").clicked() {
+                        let can_install_now = self.update_blockers().can_install();
+                        if ui
+                            .add_enabled(can_install_now, egui::Button::new("Restart & Apply"))
+                            .on_disabled_hover_text("Close Forge and wait for running games or simulations to finish first")
+                            .clicked()
+                        {
                             if let Err(e) = crate::download::apply_connector_update_and_restart(staged) {
                                 log::error!("Failed to restart and apply update: {e}");
                             }
@@ -8356,6 +8505,20 @@ mod deck_picker_tests {
             find_local_deck_path(&deck, &local, None),
             Some("my commander deck".to_string())
         );
+    }
+
+    #[test]
+    fn updates_install_only_while_nothing_is_running() {
+        assert!(UpdateBlockers::default().can_install(), "idle Connector installs");
+        for blocked in [
+            UpdateBlockers { forge_window_open: true, ..Default::default() },
+            UpdateBlockers { simulation_running: true, ..Default::default() },
+            UpdateBlockers { session_active: true, ..Default::default() },
+            UpdateBlockers { other_work: true, ..Default::default() },
+        ] {
+            assert!(!blocked.can_install());
+        }
+        assert_eq!(UPDATE_POLL_SECS, 4 * 60 * 60, "poll every 4 hours");
     }
 
     #[test]
