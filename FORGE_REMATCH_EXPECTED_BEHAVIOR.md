@@ -2,7 +2,7 @@
 
 **For:** the Forge (killriam/forge) maintainers
 **From:** mamo-Connector, 2026-11-29
-**Status:** Connector side built (not released). The cards-under-test bug below is the most urgent. Items 1–2 are needed for the rematch to work well; item 3 is a follow-up request.
+**Status (2026-12-06):** All items are done and released, in Forge `replay-Features` (replay-features-latest) and Connector v0.3.49. The cards-under-test bug was fixed 2026-11-29, item 1 was confirmed, and items 2 and 3 were built 2026-12-06. Each section below begins with a note on what was done, followed by the original request.
 
 ## What the Connector now does
 
@@ -69,6 +69,9 @@ NewCardsSinceLastRevision=Captain Jean-Luc Picard; Displacer Kitten; Raff Capash
 > **Also fixed:** names written as `Front // Back` (double-faced, adventure and battle cards, e.g. `Witch Enchanter // Witch-Blessed Meadow|MH3`) used to load as placeholders and were dropped silently. They now resolve by their front face. Lines starting with `//` in a deck are read as comments.
 > **Item 1 confirmation:** a bare `1 Card Name` line is valid and resolves to a default printing (verified 2026-11-29 with Fellwar Stone).
 > **Bug section question (new game started inside Forge):** the `--guarantee-cards-under-test` flag only ticks seat 1's checkbox once, at launch. After that the checkbox stays as the player left it for every new game started from the lobby. It unticks itself only when seat 1 switches to a deck without `CardsUnderTest=`.
+
+**Original request:**
+
 The player types the card name, and the Connector can't check it against Forge's card database. If a name doesn't match any card (a typo, a non-English name, an unreleased card), Forge should:
 
 - **Exit non-zero quickly** (well under a second is ideal, a few seconds is fine), and
@@ -100,6 +103,9 @@ If failing fast at the CLI is hard to do, a stable one-line message in Forge's l
 > - Enables "Start rematch" while such a Forge is open. With an older Forge it keeps the "close Forge first" rule.
 >
 > Verified with two real Forge processes, an in-process GUI harness (including a game waiting on a modal dialog), and `launch_forge_with_named_seats` against a real open Forge.
+
+**Original request:**
+
 Today the button stays disabled while Forge is running, because a running Forge doesn't see the new `.dck` and a second launch would start a second Forge. What we'd like:
 
 - **Single-instance handoff:** when a second `gui ...` launch finds Forge already running, it passes its arguments to the running instance and exits 0. The running instance then:
@@ -116,7 +122,7 @@ Until this exists, the Connector keeps the "close Forge first" rule. Nothing on 
 | Item 1: a rematch deck written just before launch is found by `Name=` (sim `-d` and GUI `--deck`) | ✅ Pass. The GUI lobby shows the rematch deck in seat 1 with `--name1` applied, opponent in seat 2 |
 | Item 1: a bare `1 Fellwar Stone` line (no set code) resolves | ✅ Pass. It's dealt in the opening hand with `-g 1` |
 | Stale `CardsUnderTest=… Displacer Kitten` with no Kitten in the deck | ✅ Pass. `'Displacer Kitten' is listed under test but is not in the deck's library - skipped`, and the Kitten never enters the game |
-| Item 2: unknown card `1 Notacard Xyz` | ❌ **Still open.** Forge prints `An unsupported card was requested: "Notacard Xyz" from "null"`, then plays the game without the card (exit 0) |
+| Item 2: unknown card `1 Notacard Xyz` | ❌ Failed on 2026-11-29: Forge printed `An unsupported card was requested: "Notacard Xyz" from "null"`, then played the game without the card (exit 0). **Fixed 2026-12-06:** Forge now exits with code 3 (see item 2) |
 | Lobby replays the deck as saved after a Deck Editor save | Not tested here: it needs clicks in the GUI |
 
 Connector side, found while testing: putting in a card the deck already has (e.g. a second Arcane Signet) was accepted. The rematch now refuses it, except for basic lands.
